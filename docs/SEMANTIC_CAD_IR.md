@@ -272,6 +272,12 @@ LLM patch 只允许这些操作：`set_parameter`、`replace_node_parameter`、`
 - **Zookeeper** 将逐步修改与用户选区关联。本轮把切削节点及其字段路径和修订一起保存。对话式代理和 KCL 集成暂缓。[Zookeeper 用户指南](https://github.com/KittyCAD/documentation/blob/main/content/pages/docs/zoo-design-studio/zookeeper.mdx)
 - **FreeCAD** 把保存、重开、撤销和重算视为参数特征生命周期的一部分。本轮验证保存后的重开、恢复与失败路径。通用撤销栈和保存时重算暂缓。[FreeCAD 文档与几何指南](https://github.com/FreeCAD/FreeCAD/blob/main/contrib/guidelines/documents-and-geometry.md)
 - **Text2CAD** 使用有序 CAD 操作表示设计。本轮保留完整 IR 节点序列，并逐版本复核有明确目标的参数改动。模型权重、训练管线及向量格式暂缓。[Text2CAD 仓库](https://github.com/SadilKhan/Text2CAD)
+
+### Studio 通孔选区编辑
+
+在视口点选与孔口对齐的标记，或用「切削节点」列表选择。当前标记高亮，编辑器显示版本、切削节点、字段路径和孔径变化。标记重叠时请旋转视角或用列表改选。应用、切换或重开版本后，Studio 会重新读取孔口证据并清除上一次选区。
+
+当前范围为单实体的末端布尔切削，支持一个或两个分离的 Z 轴直圆通孔。孔径可来自独立的命名尺寸或切削圆柱的字面值。OCCT 圆柱轴线、孔壁上下界和面积与 IR 切削节点一一对应，标记投影使用同一 CAD 坐标系。编译写入修订版之前，服务核对单字段差异、未选孔的孔径与位置、外形包围盒和体积差。重开仍使用已保存的原版与修订版 manifest。[Zoo 选区感知](https://zoo.dev/docs/zoo-design-studio/zookeeper#selection-awareness) · [Zoo 特征树](https://zoo.dev/docs/zoo-design-studio/features/workspace/feature-tree)
 - `GET /v1/models/{id}/ir` 返回生成结果中的最终 IR；完整修复与执行信息通过 manifest 获取。
 
 `auto` 策略先尝试 IR；IR 校验、约束修复或执行失败时，可以回退到 legacy 路径。响应的 `provenance` 同时写入 `requested_strategy=auto`、`effective_strategy=legacy`、稳定字段 `fallback_reason`（以及兼容字段 `ir_fallback_reason`），不能把回退结果伪装成 IR 成功。

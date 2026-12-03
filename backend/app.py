@@ -34,6 +34,7 @@ try:
     from .ir_schema import IR_ID_PATTERN
     from .feature_catalog import retrieve_feature_recipes
     from .feature_metrics import brep_bounds
+    from .studio_holes import HoleTarget, describe_holes, inspect_holes, output_metrics as hole_output_metrics, same_ir, verify_hole_geometry
     from .agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
 except ImportError:  # pragma: no cover - direct backend module execution
     from legacy_adapter import legacy_design_ir_to_v2
@@ -45,6 +46,7 @@ except ImportError:  # pragma: no cover - direct backend module execution
     from ir_schema import IR_ID_PATTERN
     from feature_catalog import retrieve_feature_recipes
     from feature_metrics import brep_bounds
+    from studio_holes import HoleTarget, describe_holes, inspect_holes, output_metrics as hole_output_metrics, same_ir, verify_hole_geometry
     from agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
 
 try:
@@ -3143,52 +3145,48 @@ def _reopen_manifest(model_id: str) -> dict[str, Any]:
             or any(actual[key] != expected.get(key) for key in actual)):
             raise HTTPException(status_code=422, detail=f"model artifact differs from manifest: {name}")
         artifacts[name] = f"/v1/models/{model_id}/download?format={name}"
-    return {**manifest, "artifacts": artifacts}
+    return {**manifest, "artifacts": artifacts, "studio_holes": describe_holes(ir, _studio_hole_metrics(manifest))}
 
 
-def _through_hole_revision(edit: ThroughHoleEdit, normalized: dict[str, Any]) -> dict[str, Any]:
+def _studio_hole_metrics(manifest: dict[str, Any]) -> dict[str, Any]:
+    if "studio_revision" in manifest:
+        return manifest["geometry_metrics"]
+    analysis = manifest.get("analysis")
+    return hole_output_metrics(manifest["design_ir"], analysis.get("output_metrics") if isinstance(analysis, dict) else None)
+
+
+def _through_hole_revision(
+    edit: ThroughHoleEdit, normalized: dict[str, Any],
+) -> tuple[dict[str, Any], list[HoleTarget], dict[str, Any]]:
     parent = _reopen_manifest(edit.parent_id)
+    parent_metrics = _studio_hole_metrics(parent)
     try:
         expected = validate_ir(parent["design_ir"])
-        if expected["schema_version"] != "0.2" or len(expected["nodes"]) != 3:
-            raise ValueError("a three-node v0.2 through-hole IR is required")
-        output, = expected["outputs"]
-        cut = next(node for node in expected["nodes"] if node["id"] == output["node"])
-        if cut["operation"] != "cut" or len(cut["inputs"]) != 2 or cut["inputs"][1] != edit.cutter_id:
-            raise ValueError("the requested cutter is not the output cut's tool")
-        index = next(i for i, node in enumerate(expected["nodes"]) if node["id"] == edit.cutter_id)
-        cutter = expected["nodes"][index]
-        if cutter["operation"] != "cylinder" or cutter["kind"] != "primitive":
-            raise ValueError("the requested cutter must be a cylindrical primitive")
-        params = cutter["parameters"]
-        key = "radius" if params.get("radius") is not None else "diameter"
-        diameter_factor = 2 if key == "radius" else 1
-        reference = params[key]
-        if isinstance(reference, str):
-            name = reference.strip()
-            owner = expected["parameters"][name]
-            replacement = normalized["parameters"][name]["value"]
-            key = "value"
-            field_path = f"parameters.{name}.value"
-        else:
-            owner = params
-            replacement = normalized["nodes"][index]["parameters"][key]
-            field_path = f"nodes[{index}].parameters.{key}"
-        before = owner[key]
-        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in (before, replacement)):
+        before = inspect_holes(expected, parent_metrics)
+        target = next((hole for hole in before if hole.cutter_id == edit.cutter_id), None)
+        if target is None:
+            raise ValueError("the cutter is not a verified region of the parent version")
+        owner, edited = expected, normalized
+        for part in target.value_path[:-1]:
+            owner, edited = owner[part], edited[part]
+        key = target.value_path[-1]
+        replacement = edited[key]
+        if type(replacement) not in (int, float) or not math.isfinite(replacement) or replacement <= 0:
             raise ValueError("the cutter size must be a finite positive number")
+        diameter = replacement * 2 if target.size_field == "radius" else replacement
+        if not math.isfinite(diameter) or diameter == target.diameter_mm:
+            raise ValueError("a different, finite diameter is required")
         owner[key] = replacement
-        diameter = replacement * diameter_factor
-        if not math.isfinite(diameter) or before == replacement or expected != normalized:
+        if not same_ir(expected, normalized):
             raise ValueError("only the selected cutter's size may change")
-    except (IndexError, KeyError, OverflowError, StopIteration, TypeError, ValueError) as exc:
+    except (IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"invalid through-hole revision: {exc}") from exc
     return {
         "schema_version": STUDIO_REVISION_VERSION, "kind": "through_hole",
-        "parent_id": edit.parent_id, "cutter_id": edit.cutter_id, "field_path": field_path,
+        "parent_id": edit.parent_id, "cutter_id": edit.cutter_id, "field_path": target.field_path,
         "diameter_mm": diameter,
         "ir_sha256": _ir_digest(normalized),
-    }
+    }, before, parent_metrics
 
 
 def _export_face_mapped_glb(shape: Any, glb_path: Path) -> dict[str, Any] | None:
@@ -3675,11 +3673,11 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
             "schema_version": "0.2",
             "issues": exc.issues,
         }) from exc
-    revision = None
+    revision_context = None
     if request.through_hole is not None:
         if not request.persist:
             raise HTTPException(status_code=422, detail="a through-hole revision requires persist=true")
-        revision = _through_hole_revision(request.through_hole, normalized)
+        revision_context = _through_hole_revision(request.through_hole, normalized)
     constraint_report = solve_constraints(normalized, process_profile=PROCESS_PROFILES.get(normalized.get("process", "fdm")))
     if not constraint_report["valid"]:
         raise HTTPException(status_code=422, detail={
@@ -3711,6 +3709,18 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
     except IRExecutionError as exc:
         status_code = 503 if cq is None else 422
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    revision = None
+    studio_holes = None
+    if revision_context is not None:
+        revision, before, parent_metrics = revision_context
+        try:
+            if execution["output_node"] != before[0].cut_id or any(event.get("degraded_operations") for event in execution["trace"]):
+                raise ValueError("内核未完整执行所选通孔的布尔切削。")
+            after = inspect_holes(normalized, metrics)
+            verify_hole_geometry(before, after, parent_metrics, metrics, revision["cutter_id"], revision["diameter_mm"])
+            studio_holes = {"targets": [hole.region() for hole in after]}
+        except (OverflowError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     profile = PROCESS_PROFILES.get(str(normalized.get("process") or "fdm"), PROCESS_PROFILES["fdm"])
     required_clearance = float(request.clearance_target_mm or profile["clearance"])
     clearance: dict[str, Any] = {
@@ -3855,7 +3865,7 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
         "trace": execution["trace"],
         "model_id": persisted_model_id,
         "artifacts": persisted_artifacts,
-        **({"design_ir": normalized, "studio_revision": revision} if revision is not None else {}),
+        **({"design_ir": normalized, "studio_revision": revision, "studio_holes": studio_holes} if revision is not None else {}),
     }
 
 
@@ -4313,6 +4323,7 @@ def _generate_ir_model(
             }
             for node_id, output_shape in execution.get("output_shapes", {}).items()
         ]
+        analysis["studio_holes"] = describe_holes(normalized_ir, hole_output_metrics(normalized_ir, analysis["output_metrics"]))
         output_quality = _output_quality(execution.get("output_shapes", {}))
         analysis["output_quality"] = output_quality
         analysis["selector_matches"] = [

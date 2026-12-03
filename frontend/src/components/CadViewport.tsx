@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { fetchGlb } from '../lib/api';
+import type { ThroughHole } from '../lib/throughHole';
 import type { ModelResult } from '../types';
 
 export interface CadViewportHandle {
@@ -23,6 +24,11 @@ interface Props {
   generating: boolean;
   theme: 'dark' | 'light';
   onLoadState?: (loading: boolean) => void;
+  onModelShown: (modelId: string) => void;
+  holes: ThroughHole[];
+  selectedHoleId: string | null;
+  holeSelectionDisabled: boolean;
+  onSelectHole: (modelId: string, cutterId: string, ambiguous: boolean) => void;
   sectionAxis?: 'none' | 'x' | 'y' | 'z';
   sectionDepth?: number;
   sectionFlipped?: boolean;
@@ -34,11 +40,15 @@ interface SceneContext {
   renderer: THREE.WebGLRenderer;
   controls: OrbitControls;
   model: THREE.Group;
+  modelId: string | null;
+  cadFrame: THREE.Object3D | null;
   grid: THREE.GridHelper;
   rings: THREE.Group;
   renderOnce: () => void;
   applyAppearance: () => void;
 }
+
+const HOLE_MARKER_SIZE = 36;
 
 function disposeObject(object: THREE.Object3D) {
   object.traverse((child) => {
@@ -84,7 +94,7 @@ async function loadGlbModel(modelId: string, signal: AbortSignal) {
       child.receiveShadow = true;
     }
   });
-  return wrapper;
+  return { model: wrapper, cadFrame: scene };
 }
 
 function createDemoOrganizer() {
@@ -155,14 +165,18 @@ function createDemoOrganizer() {
 
 const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
   result, wireframe, xray, showGrid, autoRotate, generating, theme, onLoadState,
+  onModelShown, holes, selectedHoleId, holeSelectionDisabled, onSelectHole,
   sectionAxis = 'none', sectionDepth = 0, sectionFlipped = false,
 }, ref) {
   const mountRef = useRef<HTMLDivElement>(null);
   const contextRef = useRef<SceneContext | null>(null);
-  const preparedRef = useRef<{ modelId: string; model: THREE.Group } | null>(null);
+  const preparedRef = useRef<(Awaited<ReturnType<typeof loadGlbModel>> & { modelId: string }) | null>(null);
   const optionsRef = useRef({ wireframe, xray, showGrid, autoRotate, generating, theme, sectionAxis, sectionDepth, sectionFlipped });
+  const holesRef = useRef(holes);
+  const holeButtons = useRef(new Map<string, HTMLButtonElement>());
   const [ready, setReady] = useState(false);
   optionsRef.current = { wireframe, xray, showGrid, autoRotate, generating, theme, sectionAxis, sectionDepth, sectionFlipped };
+  holesRef.current = holes;
 
   const setCameraView = (view: 'iso' | 'top' | 'front' | 'right') => {
     const ctx = contextRef.current;
@@ -198,14 +212,14 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
     },
     prepareModel: async (modelId, signal) => {
       if (!contextRef.current) throw new Error('三维视口尚未就绪。');
-      const model = await loadGlbModel(modelId, signal);
+      const preview = await loadGlbModel(modelId, signal);
       if (signal.aborted || !contextRef.current) {
-        disposeObject(model);
+        disposeObject(preview.model);
         signal.throwIfAborted();
         throw new Error('三维视口尚未就绪。');
       }
       if (preparedRef.current) disposeObject(preparedRef.current.model);
-      preparedRef.current = { modelId, model };
+      preparedRef.current = { modelId, ...preview };
     },
   }));
 
@@ -280,7 +294,32 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
     const model = createDemoOrganizer();
     scene.add(model);
 
-    const renderOnce = () => renderer.render(scene, camera);
+    const renderOnce = () => {
+      renderer.render(scene, camera);
+      const ctx = contextRef.current;
+      const projected: Array<{ button: HTMLButtonElement; x: number; y: number }> = [];
+      for (const hole of holesRef.current) {
+        const button = holeButtons.current.get(hole.cutterId);
+        if (!button) continue;
+        button.hidden = true;
+        if (!ctx?.cadFrame || ctx.modelId !== hole.modelId) continue;
+        // The opening shares the imported CAD frame, including its Z-up conversion and fit transform.
+        const point = ctx.cadFrame.localToWorld(new THREE.Vector3(...hole.mouth));
+        const normal = new THREE.Vector3(0, 0, 1).transformDirection(ctx.cadFrame.matrixWorld);
+        if (normal.dot(camera.position.clone().sub(point)) <= 0
+          || renderer.clippingPlanes.some((plane) => plane.distanceToPoint(point) < -1e-6)) continue;
+        point.project(camera);
+        if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1) continue;
+        projected.push({ button, x: (point.x + 1) * mount.clientWidth / 2, y: (1 - point.y) * mount.clientHeight / 2 });
+      }
+      for (const mark of projected) {
+        mark.button.style.left = `${mark.x}px`;
+        mark.button.style.top = `${mark.y}px`;
+        mark.button.dataset.ambiguous = String(projected.some((other) => other !== mark
+          && Math.abs(other.x - mark.x) < HOLE_MARKER_SIZE && Math.abs(other.y - mark.y) < HOLE_MARKER_SIZE));
+        mark.button.hidden = false;
+      }
+    };
     const applyAppearance = () => {
       const options = optionsRef.current;
       grid.visible = options.showGrid;
@@ -331,7 +370,7 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
     };
     const observer = new ResizeObserver(resize);
     observer.observe(mount);
-    contextRef.current = { scene, camera, renderer, controls, model, grid, rings, renderOnce, applyAppearance };
+    contextRef.current = { scene, camera, renderer, controls, model, modelId: null, cadFrame: null, grid, rings, renderOnce, applyAppearance };
     resize();
     applyAppearance();
     setReady(true);
@@ -343,7 +382,7 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
       if (document.hidden) return;
       controls.update();
       if (!motionQuery.matches && optionsRef.current.generating) model.rotation.y += .0015;
-      renderer.render(scene, camera);
+      renderOnce();
     };
     raf = requestAnimationFrame(animate);
 
@@ -361,6 +400,7 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
   }, []);
 
   useEffect(() => { contextRef.current?.applyAppearance(); }, [wireframe, xray, showGrid, autoRotate, generating, theme]);
+  useEffect(() => { if (holes.length) contextRef.current?.renderOnce(); }, [holes]);
 
   useEffect(() => {
     if (!result || !ready) return;
@@ -370,11 +410,11 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
     onLoadState?.(true);
     const staged = preparedRef.current;
     preparedRef.current = null;
-    const prepared = staged?.modelId === result.model_id ? staged.model : null;
+    const prepared = staged?.modelId === result.model_id ? staged : null;
     if (staged && !prepared) disposeObject(staged.model);
     const loading = prepared ? Promise.resolve(prepared) : loadGlbModel(result.model_id, controller.signal);
     loading
-      .then((model) => {
+      .then(({ model, cadFrame }) => {
         if (controller.signal.aborted) { disposeObject(model); return; }
         const current = contextRef.current;
         if (!current) { disposeObject(model); return; }
@@ -382,8 +422,11 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
         disposeObject(current.model);
         current.scene.add(model);
         current.model = model;
+        current.modelId = result.model_id;
+        current.cadFrame = cadFrame;
         current.applyAppearance();
         if (!prepared) setCameraView('iso');
+        onModelShown(result.model_id);
       })
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -391,11 +434,25 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
       })
       .finally(() => { if (!controller.signal.aborted) onLoadState?.(false); });
     return () => { controller.abort(); onLoadState?.(false); };
-  }, [result, ready]);
+  }, [result, ready, onModelShown]);
 
   return (
     <div className="cad-canvas-wrap">
-      <div ref={mountRef} className="cad-canvas" />
+      <div ref={mountRef} className="cad-canvas">
+        {holes.map((hole) => (
+          <button key={`${hole.modelId}:${hole.cutterId}`} type="button" hidden className="cad-hole-marker"
+            ref={(button) => {
+              if (button) holeButtons.current.set(hole.cutterId, button);
+              else holeButtons.current.delete(hole.cutterId);
+            }}
+            style={{ width: HOLE_MARKER_SIZE, height: HOLE_MARKER_SIZE }}
+            aria-pressed={selectedHoleId === hole.cutterId} aria-label={`孔口 ${hole.cutterId} · Ø${hole.diameter} mm`}
+            title={`${hole.cutterId} · Ø${hole.diameter} mm`} disabled={holeSelectionDisabled}
+            onClick={(event) => onSelectHole(hole.modelId, hole.cutterId, event.currentTarget.dataset.ambiguous === 'true')}>
+            Ø
+          </button>
+        ))}
+      </div>
       {generating && (
         <div className="viewport-generating" aria-live="polite">
           <span className="scan-bracket" />

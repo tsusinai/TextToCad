@@ -1,5 +1,5 @@
 import { fetchReopenManifest } from './api';
-import { findThroughHole, throughHoleRevision } from './throughHole';
+import { findThroughHoles, throughHoleRevision } from './throughHole';
 import type { HistoryItem, IrCompileResult, MaterialType, ModelParameters, ModelResult, ProcessType, StudioRevision } from '../types';
 
 export interface ProjectLocation {
@@ -89,7 +89,7 @@ function originalItem({ modelId, manifest, ir, metrics, artifacts }: ArchivedMod
     model_id: modelId, title, process, artifacts, design_ir: ir,
     parameters: { ...parameters, width: bbox!.x, depth: bbox!.y, height: bbox!.z } as unknown as ModelParameters,
     checks: record(manifest.checks) ?? {},
-    analysis: record(manifest.analysis),
+    analysis: { ...record(manifest.analysis), studio_holes: manifest.studio_holes },
   };
   return { id: modelId, title, prompt: typeof intent === 'string' ? intent : title, createdAt: 0, process, material, result };
 }
@@ -118,11 +118,12 @@ export async function loadStudioProject(project: ProjectLocation, signal: AbortS
   const items = [base];
   for (const { modelId, ir, metrics, manifest, artifacts, revision } of chain.reverse()) {
     const previous = base.result!;
-    const hole = findThroughHole(previous);
+    const hole = findThroughHoles(previous).holes.find((candidate) => candidate.cutterId === revision?.cutter_id);
     const validation = record(manifest.compile_validation);
     if (!revision || !hole || !Array.isArray(validation?.trace)) throw new Error('存档缺少可复核的通孔编译证据。');
     const compiled = {
       ...validation, model_id: modelId, design_ir: ir, metrics, artifacts, studio_revision: revision,
+      studio_holes: record(manifest.studio_holes),
     } as IrCompileResult;
     const result = throughHoleRevision(previous, hole, revision.diameter_mm, compiled);
     base = revisedItem(base, result, revision.diameter_mm, 0);

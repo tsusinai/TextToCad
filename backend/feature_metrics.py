@@ -655,6 +655,8 @@ def measure_occt_features(shape: Any) -> dict[str, Any]:
                     "radius_mm": round(float(cylinder.Radius()), 6),
                     "diameter_mm": round(float(cylinder.Radius()) * 2.0, 6),
                     "axis": axis,
+                    "axis_location": _vector_tuple(cylinder.Location()),
+                    "z_bounds_mm": [round(face_bbox["zmin"], 6), round(face_bbox["zmax"], 6)],
                     "center": center,
                     "extent_mm": _axis_extent(face_bbox, axis),
                     "area_mm2": area,

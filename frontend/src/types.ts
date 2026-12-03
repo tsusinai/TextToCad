@@ -71,6 +71,7 @@ export interface IrCompileResult {
   trace: Array<{ id: string; degraded_operations?: Array<{ reason: string }> }>;
   design_ir?: Record<string, unknown>;
   studio_revision?: StudioRevision;
+  studio_holes?: Record<string, unknown>;
 }
 
 export interface StudioRevision {

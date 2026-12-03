@@ -2,13 +2,17 @@
 
 Run with pytest and playwright installed. Set TEXTTOCAD_STUDIO_URL to the Studio
 URL including its ?backend= URL. TEXTTOCAD_CHROMIUM can select a local Chromium.
+Set TEXTTOCAD_STUDIO_ARTIFACT_ROOT to the test backend's temporary artifact
+directory to run the browser test with the generated two-hole fixtures.
 """
 
 from copy import deepcopy
 import os
+from pathlib import Path
 import re
+import runpy
 import shutil
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import pytest
 
@@ -19,6 +23,7 @@ pytestmark = pytest.mark.skipif(not studio_url, reason="TEXTTOCAD_STUDIO_URL mus
 def studio_page(browser):
     page = browser.new_page(reduced_motion="reduce", locale="zh-CN", viewport={"width": 1024, "height": 768})
     page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+    # Keep continuous animation off, while model loads and view controls still draw with SwiftShader.
     page.add_init_script("window.requestAnimationFrame = () => 0; window.cancelAnimationFrame = () => {};")
     return page
 
@@ -27,9 +32,8 @@ def test_apply_reopen_and_restore_axial_through_hole():
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as driver, driver.chromium.launch(
         executable_path=os.getenv("TEXTTOCAD_CHROMIUM") or shutil.which("chromium"),
-        # Exercise the real GLB loader without relying on a GPU to rasterize the viewport.
         args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-              "--disable-gl-drawing-for-tests", "--disable-gpu-compositing"],
+              "--disable-gpu-compositing"],
     ) as browser:
         page = studio_page(browser)
         expect = playwright.expect
@@ -55,7 +59,19 @@ def test_apply_reopen_and_restore_axial_through_hole():
         hud = page.get_by_label("CAD Metrology and Metrics")
         expect(hud.get_by_text("B-Rep 有效")).to_be_visible()
 
+        page.get_by_role("button", name="TOP", exact=True).press("Enter")
+        marker = page.get_by_role("button", name="孔口 hole_cylinder · Ø12 mm", exact=True)
+        expect(marker).to_be_visible()
+        marker.click(force=True)
+        expect(marker).to_have_attribute("aria-pressed", "true")
+        expect(panel.get_by_label("切削节点")).to_have_value("hole_cylinder")
+        expect(panel.get_by_text(f"版本 {original_id[:8].upper()} · hole_cylinder")).to_be_visible()
+        panel.get_by_role("button", name="清除选择").press("Enter")
+        expect(marker).to_have_attribute("aria-pressed", "false")
+        expect(panel.get_by_label("新直径（mm）")).to_have_count(0)
+
         panel.get_by_label("切削节点").select_option("hole_cylinder")
+        expect(marker).to_have_attribute("aria-pressed", "true")
         input_field = panel.get_by_label("新直径（mm）")
         apply = panel.get_by_role("button", name="编译并应用")
         input_field.fill("0")
@@ -130,6 +146,8 @@ def test_apply_reopen_and_restore_axial_through_hole():
         if compile_error.is_visible():
             pytest.fail(compile_error.inner_text())
         expect(current_id).to_have_text(f"ID {revised['model_id'][:8].upper()}")
+        expect(panel.get_by_label("切削节点")).to_have_value("")
+        expect(panel.get_by_label("新直径（mm）")).to_have_count(0)
         expect(hud.get_by_role("alert")).to_contain_text("测试量测服务不可用")
         expect(hud.get_by_text("零件体积")).to_have_count(0)
         expect(hud.get_by_text("B-Rep 有效")).to_have_count(0)
@@ -148,6 +166,7 @@ def test_apply_reopen_and_restore_axial_through_hole():
         assert parse_qs(urlsplit(project_url).query)["project"] == [revision_id]
         page.reload(wait_until="domcontentloaded")
         expect(change_applied).to_be_visible()
+        expect(panel.get_by_label("切削节点")).to_have_value("")
         expect(current_id).to_have_text(f"ID {revision_id[:8].upper()}")
         expect(page.get_by_role("button", name=f"打开版本 {original['title']}", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name=re.compile(r"打开版本 .*Ø14 mm"))).to_be_visible()
@@ -189,6 +208,7 @@ def test_apply_reopen_and_restore_axial_through_hole():
 
         panel.get_by_role("button", name="恢复上一版").press("Enter")
         expect(panel.get_by_text("当前 Ø12 mm · Z 轴")).to_be_visible()
+        expect(panel.get_by_label("切削节点")).to_have_value("")
         expect(current_id).to_have_text(f"ID {original_id[:8].upper()}")
         page.get_by_role("button", name="CAD 尺寸量测").press("Enter")
         expect(hud.get_by_text("B-Rep 有效")).to_be_visible()
@@ -203,3 +223,107 @@ def test_apply_reopen_and_restore_axial_through_hole():
         expect(reopened.get_by_text("当前 Ø12 mm · Z 轴")).to_be_visible()
         reopened.get_by_role("button", name=re.compile(r"打开版本 .*Ø14 mm")).press("Enter")
         expect(reopened.get_by_text("当前 Ø14 mm · Z 轴")).to_be_visible()
+
+
+def project_url(project_id):
+    parts = urlsplit(studio_url)
+    query = parse_qs(parts.query)
+    query["project"] = [project_id]
+    return urlunsplit(parts._replace(query=urlencode(query, doseq=True)))
+
+
+def test_two_hole_markers_require_unique_selection(monkeypatch):
+    artifact_root = os.getenv("TEXTTOCAD_STUDIO_ARTIFACT_ROOT")
+    if not artifact_root:
+        pytest.skip("a temporary Studio artifact directory is required for the two-hole fixtures")
+    helpers = runpy.run_path(str(Path(__file__).resolve().parents[2] / "backend" / "test_studio_hole_regions.py"))
+    original = helpers["seed_region_fixture"](monkeypatch, artifact_root)
+    ambiguous = helpers["seed_region_fixture"](monkeypatch, artifact_root, "coincident")
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as driver, driver.chromium.launch(
+        executable_path=os.getenv("TEXTTOCAD_CHROMIUM") or shutil.which("chromium"),
+        args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+              "--disable-gpu-compositing"],
+    ) as browser:
+        page = studio_page(browser)
+        expect = playwright.expect
+        expect.set_options(timeout=15000)
+        page.goto(project_url(original["model_id"]), wait_until="domcontentloaded")
+        panel = page.get_by_role("region", name="轴向通孔")
+        select = panel.get_by_label("切削节点")
+        expect(select).to_be_enabled()
+
+        left = page.get_by_role("button", name="孔口 hole_left · Ø12 mm", exact=True)
+        right = page.get_by_role("button", name="孔口 hole_right · Ø12 mm", exact=True)
+        requests = []
+        page.on("request", lambda request: requests.append(request.url) if request.url.endswith("/v1/ir/compile") else None)
+
+        page.get_by_role("button", name="FRONT", exact=True).press("Enter")
+        expect(left).to_have_attribute("data-ambiguous", "true")
+        expect(right).to_have_attribute("data-ambiguous", "true")
+        right.click(force=True)
+        expect(panel.get_by_text("视口标记重叠。请旋转视角，或从切削节点列表改选。")).to_be_visible()
+        expect(select).to_have_value("")
+        expect(panel.get_by_label("新直径（mm）")).to_have_count(0)
+        assert not requests
+
+        page.get_by_role("button", name="TOP", exact=True).press("Enter")
+        expect(left).to_have_attribute("data-ambiguous", "false")
+        left.click(force=True)
+        expect(left).to_have_attribute("aria-pressed", "true")
+        expect(right).to_have_attribute("aria-pressed", "false")
+        expect(select).to_have_value("hole_left")
+        diameter = panel.get_by_label("新直径（mm）")
+        original_url = page.url
+        diameter.fill("38")
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as rejected:
+            panel.get_by_role("button", name="编译并应用").press("Enter")
+        assert rejected.value.status == 422
+        expect(panel.get_by_role("alert")).to_contain_text("原版本仍为当前版本")
+        expect(left).to_have_attribute("aria-pressed", "true")
+        assert page.url == original_url
+
+        diameter.fill("14")
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as compiled:
+            panel.get_by_role("button", name="编译并应用").press("Enter")
+        assert compiled.value.ok, compiled.value.text()
+        after_left = compiled.value.json()
+        assert after_left["metrics"]["feature_metrics"]["hole_diameters_mm"] == [12, 14]
+        assert helpers["target_geometry"](after_left) == {"hole_left": (14, [0, -12, 12]), "hole_right": (12, [0, 12, 12])}
+        expect(page.get_by_role("button", name="孔口 hole_left · Ø14 mm", exact=True)).to_have_attribute("aria-pressed", "false")
+        expect(select).to_have_value("")
+
+        page.reload(wait_until="domcontentloaded")
+        expect(select).to_be_enabled()
+        expect(select).to_have_value("")
+        select.select_option("hole_right")
+        expect(right).to_have_attribute("aria-pressed", "true")
+        panel.get_by_label("新直径（mm）").fill("10")
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as compiled:
+            panel.get_by_role("button", name="编译并应用").press("Enter")
+        assert compiled.value.ok, compiled.value.text()
+        after_right = compiled.value.json()
+        assert after_right["studio_revision"]["parent_id"] == after_left["model_id"]
+        assert helpers["target_geometry"](after_right) == {"hole_left": (14, [0, -12, 12]), "hole_right": (10, [0, 12, 12])}
+        expect(page.get_by_role("button", name="孔口 hole_right · Ø10 mm", exact=True)).to_have_attribute("aria-pressed", "false")
+
+        page.reload(wait_until="domcontentloaded")
+        expect(page.get_by_role("button", name="孔口 hole_right · Ø10 mm", exact=True)).to_be_visible()
+        expect(select).to_have_value("")
+        restore = panel.get_by_role("button", name="恢复上一版")
+        restore.press("Enter")
+        expect(right).to_be_visible()
+        expect(page.get_by_role("button", name="孔口 hole_left · Ø14 mm", exact=True)).to_be_visible()
+        restore.press("Enter")
+        expect(left).to_be_visible()
+        expect(right).to_be_visible()
+        expect(select).to_have_value("")
+        location = parse_qs(urlsplit(page.url).query)
+        assert location["project"] == [after_right["model_id"]] and location["version"] == [original["model_id"]]
+
+        page.goto(project_url(ambiguous["model_id"]), wait_until="domcontentloaded")
+        expect(panel.get_by_text("无法将切削节点与完整孔壁一一对应，请改选模型。")).to_be_visible()
+        expect(panel.get_by_role("combobox")).to_have_count(0)
+        expect(page.get_by_role("button", name=re.compile(r"^孔口 "))).to_have_count(0)
+        assert len(requests) == 3

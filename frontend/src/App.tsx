@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowDownToLine, ArrowUpRight, Box, Braces, Check, ChevronDown,
   CircleHelp, Command, Cuboid, Download, Expand, FileBox, FileText, Gauge, Grid3X3,
@@ -18,7 +18,8 @@ import ThroughHoleEditor from './components/ThroughHoleEditor';
 import { checkHealth, compileIr, downloadModel, generateModel } from './lib/api';
 import { isModelId, loadStudioProject, readProjectLocation, revisedItem, writeProjectLocation } from './lib/project';
 import type { ProjectLocation } from './lib/project';
-import { findThroughHole, patchThroughHole, throughHoleRevision } from './lib/throughHole';
+import { findThroughHoles, patchThroughHole, throughHoleRevision } from './lib/throughHole';
+import type { ThroughHole } from './lib/throughHole';
 import type {
   GenerateSettings, GenerationProgress, HistoryItem, MaterialType,
   ModelResult, ProcessType, ToastItem, ToastKind,
@@ -46,6 +47,7 @@ const STAGE_LABELS: Record<string, string> = {
   export: '封装工业格式', complete: '几何编译完成',
 };
 const GENERATION_STEPS = ['语义解析', 'IR 规划', 'B-Rep 求解', '制造校验'];
+const NO_HOLES: ThroughHole[] = [];
 const EXPORT_FORMATS = [
   { format: 'step', icon: Cuboid, label: '参数化交换' },
   { format: 'stl', icon: Layers3, label: '网格打印' },
@@ -96,6 +98,10 @@ function App() {
   const [projectDraft, setProjectDraft] = useState('');
   const [openingProject, setOpeningProject] = useState(false);
   const [projectError, setProjectError] = useState('');
+  const [holeSelection, setHoleSelection] = useState<Pick<ThroughHole, 'modelId' | 'cutterId'> | null>(null);
+  const [selectionMessage, setSelectionMessage] = useState('');
+  const [editingHole, setEditingHole] = useState(false);
+  const [shownModelId, setShownModelId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [wireframe, setWireframe] = useState(false);
   const [xray, setXray] = useState(false);
@@ -178,8 +184,10 @@ function App() {
   }, []);
 
   const cancelHoleEdit = useCallback(() => {
-    holeEditRef.current?.abort();
+    if (!holeEditRef.current) return;
+    holeEditRef.current.abort();
     holeEditRef.current = null;
+    setEditingHole(false);
   }, []);
 
   const cancelProjectOpen = useCallback(() => {
@@ -193,6 +201,8 @@ function App() {
     writeProjectLocation(project);
     setProjectDraft(project?.headId ?? '');
     setProjectError('');
+    setHoleSelection(null);
+    setSelectionMessage('');
   }, []);
 
   const handleGenerate = useCallback(async () => {
@@ -351,7 +361,14 @@ function App() {
         event.preventDefault();
         promptRef.current?.focus();
       }
-      if (event.key === 'Escape') { setHelpOpen(false); setSettingsOpen(false); }
+      if (event.key === 'Escape') {
+        setHelpOpen(false);
+        setSettingsOpen(false);
+        if (!holeEditRef.current) {
+          setHoleSelection(null);
+          setSelectionMessage('');
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -386,15 +403,38 @@ function App() {
 
   const activeItem = history.find((item) => item.id === activeId);
   const parent = activeItem?.parentId ? history.find((item) => item.id === activeItem.parentId) : undefined;
-  const hole = result ? findThroughHole(result) : null;
+  const inspection = useMemo(() => result ? findThroughHoles(result) : null, [result]);
+  const holes = inspection?.holes ?? NO_HOLES;
+  const selectedHole = holes.find((hole) => hole.modelId === holeSelection?.modelId && hole.cutterId === holeSelection.cutterId) ?? null;
+  const holeSelectionDisabled = editingHole || openingProject || shownModelId !== result?.model_id;
 
-  const applyHole = async (diameter: number) => {
+  const selectHole = (modelId: string, cutterId: string | null, ambiguous = false) => {
+    if (holeEditRef.current || projectOpenRef.current) return;
+    if (!cutterId) {
+      setHoleSelection(null);
+      setSelectionMessage('');
+    } else if (modelId !== result?.model_id || modelId !== shownModelId || !holes.some((hole) => hole.cutterId === cutterId)) {
+      setHoleSelection(null);
+      setSelectionMessage('选区已失效，请在当前模型中重新选择。');
+    } else if (ambiguous) {
+      setHoleSelection(null);
+      setSelectionMessage('视口标记重叠。请旋转视角，或从切削节点列表改选。');
+    } else {
+      setHoleSelection({ modelId, cutterId });
+      setSelectionMessage('');
+    }
+  };
+
+  const applyHole = async (target: ThroughHole, diameter: number) => {
     const base = activeItem;
     const viewport = viewportRef.current;
-    if (!base?.result || !viewport || !hole || holeEditRef.current) return;
-    cancelProjectOpen();
+    const hole = selectedHole;
+    if (!base?.result || !viewport || !hole || holeSelectionDisabled || holeEditRef.current
+      || hole.modelId !== base.id || target.modelId !== hole.modelId || target.cutterId !== hole.cutterId
+      || target.fieldPath !== hole.fieldPath) throw new Error('选区已失效，请在当前模型中重新选择。');
     const controller = new AbortController();
     holeEditRef.current = controller;
+    setEditingHole(true);
     let timedOut = false;
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 90000);
     try {
@@ -414,7 +454,10 @@ function App() {
       if (!controller.signal.aborted) throw error;
     } finally {
       window.clearTimeout(timeout);
-      if (holeEditRef.current === controller) holeEditRef.current = null;
+      if (holeEditRef.current === controller) {
+        holeEditRef.current = null;
+        setEditingHole(false);
+      }
     }
   };
 
@@ -565,8 +608,10 @@ function App() {
               <div className="composer-generate">
                 <MagneticGenerateButton generating={generating} onGenerate={() => void handleGenerate()} />
               </div>
-              {hole && result ? (
-                <ThroughHoleEditor key={result.model_id} hole={hole} onApply={applyHole}
+              {result && (holes.length > 0 || inspection?.reason) ? (
+                <ThroughHoleEditor key={result.model_id} holes={holes} selected={selectedHole} reason={inspection?.reason}
+                  selectionMessage={selectionMessage} disabled={holeSelectionDisabled} compiling={editingHole}
+                  onSelect={(cutterId) => selectHole(result.model_id, cutterId)} onApply={applyHole}
                   onRestore={parent?.result ? () => selectHistory(parent) : undefined} />
               ) : (
                 <div className="semantic-preview" aria-label="语义 CAD 结构摘要">
@@ -634,6 +679,11 @@ function App() {
                 generating={generating}
                 theme={theme}
                 onLoadState={setModelLoading}
+                onModelShown={setShownModelId}
+                holes={holes}
+                selectedHoleId={selectedHole?.cutterId ?? null}
+                holeSelectionDisabled={holeSelectionDisabled}
+                onSelectHole={selectHole}
                 sectionAxis={sectionAxis}
                 sectionDepth={sectionDepth}
                 sectionFlipped={sectionFlipped}

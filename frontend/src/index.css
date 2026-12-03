@@ -216,6 +216,12 @@ a { color: inherit; text-decoration: none; }
 .cad-canvas-wrap, .cad-canvas { position: absolute; inset: 60px 0 112px; }
 .cad-canvas canvas { display: block; width: 100%; height: 100%; cursor: grab; }
 .cad-canvas canvas:active { cursor: grabbing; }
+.cad-hole-marker { position: absolute; z-index: 3; display: grid; place-items: center; translate: -50% -50%; border-radius: 50%; border: 2px solid var(--acid); background: var(--surface-solid); color: var(--acid); font: 600 16px/1 "IBM Plex Mono", monospace; box-shadow: 0 0 0 2px var(--surface-solid); cursor: pointer; }
+.cad-hole-marker[hidden] { display: none; }
+.cad-hole-marker:hover, .cad-hole-marker:focus-visible, .cad-hole-marker[aria-pressed="true"] { background: var(--acid); color: var(--acid-ink); }
+.cad-hole-marker[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--surface-solid), 0 0 0 5px var(--acid); }
+.cad-hole-marker[data-ambiguous="true"] { border-style: dashed; }
+.cad-hole-marker:disabled { cursor: default; }
 .viewport-tools { position: absolute; z-index: 7; left: 17px; top: 89px; display: flex; flex-direction: column; gap: 5px; padding: 6px; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); backdrop-filter: blur(15px); }
 .viewport-tools button { position: relative; width: 31px; height: 31px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; transition: all .25s var(--ux-spring); }
 .viewport-tools button:hover, .viewport-tools button.active { background: var(--acid); color: var(--acid-ink); transform: scale(1.06); }
