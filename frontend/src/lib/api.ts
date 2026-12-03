@@ -1,4 +1,4 @@
-import type { GenerateSettings, GenerationProgress, ModelResult } from '../types';
+import type { GenerateSettings, GenerationProgress, IrCompileResult, MeasureResult, ModelResult } from '../types';
 
 const queryBackend = new URLSearchParams(window.location.search).get('backend');
 const globalConfig = window as Window & {
@@ -24,20 +24,19 @@ async function backendFetch(path: string, init: RequestInit = {}) {
   return fetch(resolveBackendUrl(path), { ...init, headers });
 }
 
-function detail(payload: unknown, fallback: string) {
-  if (!payload || typeof payload !== 'object') return fallback;
+function errorDetail(payload: unknown): string | undefined {
+  if (typeof payload === 'string') return payload.trim() || undefined;
+  if (Array.isArray(payload)) return payload.map(errorDetail).filter(Boolean).slice(0, 3).join('；') || undefined;
+  if (!payload || typeof payload !== 'object') return undefined;
   const value = payload as Record<string, unknown>;
-  if (typeof value.detail === 'string') return value.detail;
-  if (value.error && typeof value.error === 'object') {
-    const error = value.error as Record<string, unknown>;
-    if (typeof error.detail === 'string') return error.detail;
-  }
-  return fallback;
+  return errorDetail(value.detail) || errorDetail(value.error)
+    || errorDetail(value.message) || errorDetail(value.msg) || errorDetail(value.issues)
+    || errorDetail(value.constraints) || errorDetail(value.violations);
 }
 
 async function errorFrom(response: Response) {
   const payload = await response.json().catch(() => null);
-  return new Error(detail(payload, `几何引擎返回 ${response.status}`));
+  return new Error(errorDetail(payload) || `几何引擎返回 ${response.status}`);
 }
 
 function wait(ms: number, signal?: AbortSignal) {
@@ -94,12 +93,23 @@ export async function generateModel(
       if (status.progress) onProgress(status.progress);
       if (status.status === 'succeeded') return status.result as ModelResult;
       if (status.status === 'cancelled') throw new DOMException('Cancelled', 'AbortError');
-      if (status.status === 'failed') throw new Error(detail(status.error, '模型生成失败'));
+      if (status.status === 'failed') throw new Error(errorDetail(status.error) || '模型生成失败');
       await wait(350, signal);
     }
   } finally {
     signal.removeEventListener('abort', cancelRemote);
   }
+}
+
+export async function compileIr(ir: Record<string, unknown>, signal: AbortSignal): Promise<IrCompileResult> {
+  const response = await backendFetch('/v1/ir/compile', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ir, persist: true }),
+    signal,
+  });
+  if (!response.ok) throw await errorFrom(response);
+  return response.json();
 }
 
 export async function fetchGlb(modelId: string, signal?: AbortSignal) {
@@ -128,7 +138,7 @@ export async function fetchDrawingSvg(modelId: string, signal?: AbortSignal): Pr
   return response.text();
 }
 
-export async function fetchMeasure(modelId: string, signal?: AbortSignal): Promise<import('../types').MeasureResult> {
+export async function fetchMeasure(modelId: string, signal?: AbortSignal): Promise<MeasureResult> {
   const response = await backendFetch(`/v1/models/${modelId}/measure`, { signal });
   if (!response.ok) throw await errorFrom(response);
   return response.json();

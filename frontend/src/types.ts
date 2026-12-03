@@ -57,6 +57,18 @@ export interface HistoryItem {
   process: ProcessType;
   material: MaterialType;
   result?: ModelResult;
+  parentId?: string;
+}
+
+export interface IrCompileResult {
+  valid: boolean;
+  model_id: string | null;
+  artifacts: Record<string, string> | null;
+  output_node: string;
+  metrics: Record<string, unknown>;
+  constraints: { valid: boolean };
+  output_quality: { valid: boolean };
+  trace: Array<{ id: string; degraded_operations?: Array<{ reason: string }> }>;
 }
 
 export interface ToastItem {

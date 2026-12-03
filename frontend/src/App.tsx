@@ -14,7 +14,9 @@ import ToastStack from './components/ToastStack';
 import DrawingModal from './components/DrawingModal';
 import MeasureHud from './components/MeasureHud';
 import SectionToolbar from './components/SectionToolbar';
-import { checkHealth, downloadModel, generateModel } from './lib/api';
+import ThroughHoleEditor from './components/ThroughHoleEditor';
+import { checkHealth, compileIr, downloadModel, generateModel } from './lib/api';
+import { findThroughHole, patchThroughHole, throughHoleRevision } from './lib/throughHole';
 import type {
   GenerateSettings, GenerationProgress, HistoryItem, MaterialType,
   ModelResult, ProcessType, ToastItem, ToastKind,
@@ -42,6 +44,16 @@ const STAGE_LABELS: Record<string, string> = {
   export: '封装工业格式', complete: '几何编译完成',
 };
 const GENERATION_STEPS = ['语义解析', 'IR 规划', 'B-Rep 求解', '制造校验'];
+const EXPORT_FORMATS = [
+  { format: 'step', icon: Cuboid, label: '参数化交换' },
+  { format: 'stl', icon: Layers3, label: '网格打印' },
+  { format: '3mf', icon: Box, label: '制造数据' },
+  { format: 'glb', icon: FileBox, label: '实时预览' },
+] as const;
+
+function availableExports(result: ModelResult | null) {
+  return EXPORT_FORMATS.filter(({ format }) => Boolean(result?.artifacts[format]));
+}
 
 function readDraft() {
   try {
@@ -97,6 +109,7 @@ function App() {
   const stageRef = useRef<HTMLElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const generationRef = useRef<AbortController | null>(null);
+  const holeEditRef = useRef<AbortController | null>(null);
   const generationSeq = useRef(0);
   const toastSeq = useRef(0);
 
@@ -158,6 +171,11 @@ function App() {
     setStage(STAGE_LABELS[name] || update.current_step || name.replaceAll('_', ' ').toUpperCase());
   }, []);
 
+  const cancelHoleEdit = useCallback(() => {
+    holeEditRef.current?.abort();
+    holeEditRef.current = null;
+  }, []);
+
   const handleGenerate = useCallback(async () => {
     const cleanPrompt = prompt.trim();
     if (cleanPrompt.length < 3) {
@@ -165,6 +183,7 @@ function App() {
       promptRef.current?.focus();
       return;
     }
+    cancelHoleEdit();
     generationRef.current?.abort();
     const controller = new AbortController();
     generationRef.current = controller;
@@ -173,6 +192,7 @@ function App() {
     if (controller.signal.aborted || sequence !== generationSeq.current) return;
     let timedOut = false;
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, settings.mode === 'agent' ? 120000 : 90000);
+    cancelHoleEdit();
     setGenerating(true);
     setResult(null);
     setProgress(4);
@@ -198,7 +218,8 @@ function App() {
         setProgress(100);
         setStage('几何编译完成');
         dismissToast(waitingToast);
-        notify('ok', '模型已完成编译', `${generated.title} · STEP / STL / 3MF 可导出`);
+        const formats = availableExports(generated).map(({ format }) => format.toUpperCase()).join(' / ');
+        notify('ok', '模型已完成编译', formats ? `${generated.title} · ${formats} 可导出` : generated.title);
       } else {
         for (let index = 0; index < GENERATION_STEPS.length; index += 1) {
           await delay(650, controller.signal);
@@ -231,7 +252,7 @@ function App() {
       window.clearTimeout(timeout);
       if (sequence === generationSeq.current) setGenerating(false);
     }
-  }, [backend, dismissToast, notify, onGenerationProgress, prompt, settings, verifyHealth]);
+  }, [backend, cancelHoleEdit, dismissToast, notify, onGenerationProgress, prompt, settings, verifyHealth]);
 
   const cancelGeneration = useCallback(() => {
     generationRef.current?.abort();
@@ -258,9 +279,13 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [generating, handleGenerate]);
 
-  useEffect(() => () => generationRef.current?.abort(), []);
+  useEffect(() => () => {
+    generationRef.current?.abort();
+    cancelHoleEdit();
+  }, [cancelHoleEdit]);
 
   const selectHistory = (item: HistoryItem) => {
+    cancelHoleEdit();
     if (generating) cancelGeneration();
     setPrompt(item.prompt);
     setSettings((current) => ({ ...current, process: item.process, material: item.material }));
@@ -272,16 +297,54 @@ function App() {
     notify('info', item.result ? '版本已恢复' : '创作模板已载入', item.result ? item.title : '点击生成以编译此参数组合');
   };
 
+  const activeItem = history.find((item) => item.id === activeId);
+  const parent = activeItem?.parentId ? history.find((item) => item.id === activeItem.parentId) : undefined;
+  const hole = result ? findThroughHole(result) : null;
+
+  const applyHole = async (diameter: number) => {
+    const base = activeItem;
+    const viewport = viewportRef.current;
+    if (!base?.result || !viewport || !hole || holeEditRef.current) return;
+    const controller = new AbortController();
+    holeEditRef.current = controller;
+    let timedOut = false;
+    const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 90000);
+    try {
+      const ir = patchThroughHole(hole, diameter);
+      const compiled = await compileIr(ir, controller.signal);
+      const revised = throughHoleRevision(base.result, hole, diameter, ir, compiled);
+      await viewport.prepareModel(revised.model_id, controller.signal);
+      controller.signal.throwIfAborted();
+      const revision: HistoryItem = {
+        id: revised.model_id,
+        title: `${base.result.title} · Ø${diameter} mm`,
+        prompt: base.prompt,
+        process: base.process,
+        material: base.material,
+        createdAt: Date.now(),
+        parentId: base.id,
+        result: revised,
+      };
+      setHistory((current) => [revision, base, ...current.filter((item) => item.id !== base.id)].slice(0, 12));
+      setResult(revised);
+      setActiveId(revision.id);
+      setStage('通孔重编译已应用');
+    } catch (error) {
+      if (timedOut) throw new Error('通孔重编译超时，请重试。');
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      window.clearTimeout(timeout);
+      if (holeEditRef.current === controller) holeEditRef.current = null;
+    }
+  };
+
   const changeView = (next: 'iso' | 'top' | 'front' | 'right') => {
     setView(next);
     viewportRef.current?.setView(next);
   };
 
   const exportModel = async (format: 'step' | 'stl' | '3mf' | 'glb') => {
-    if (!result) {
-      notify('info', '工业导出需要真实几何', '连接后端并生成模型后，可导出 STEP / STL / 3MF');
-      return;
-    }
+    if (!result?.artifacts[format]) return;
     const pending = notify('wait', `正在准备 ${format.toUpperCase()}`, '正在从几何引擎读取工业文件');
     try {
       await downloadModel(result.model_id, format);
@@ -422,13 +485,18 @@ function App() {
               <div className="composer-generate">
                 <MagneticGenerateButton generating={generating} onGenerate={() => void handleGenerate()} />
               </div>
-              <div className="semantic-preview" aria-label="语义 CAD 结构摘要">
-                <div className="semantic-preview-head"><span>LIVE SEMANTIC OUTLINE</span><Braces size={12} /></div>
-                <div className="semantic-node"><span>01</span><div><b>ENTITY</b><small>{result?.parameters?.kind || 'parametric_organizer'}</small></div><i /></div>
-                <div className="semantic-node"><span>02</span><div><b>FEATURES</b><small>{parameters?.compartments ?? 3} compartments · cable channel</small></div><i /></div>
-                <div className="semantic-node"><span>03</span><div><b>CONSTRAINT</b><small>R {parameters?.chamfer ?? 2}.0 mm · wall {parameters?.wall ?? 2.4} mm</small></div><i /></div>
-                <div className="semantic-schema"><span>IR::V0.2</span><span>VALIDATED SCHEMA</span></div>
-              </div>
+              {hole && result ? (
+                <ThroughHoleEditor key={result.model_id} hole={hole} onApply={applyHole}
+                  onRestore={parent?.result ? () => selectHistory(parent) : undefined} />
+              ) : (
+                <div className="semantic-preview" aria-label="语义 CAD 结构摘要">
+                  <div className="semantic-preview-head"><span>LIVE SEMANTIC OUTLINE</span><Braces size={12} /></div>
+                  <div className="semantic-node"><span>01</span><div><b>ENTITY</b><small>{result?.parameters?.kind || 'parametric_organizer'}</small></div><i /></div>
+                  <div className="semantic-node"><span>02</span><div><b>FEATURES</b><small>{parameters?.compartments ?? 3} compartments · cable channel</small></div><i /></div>
+                  <div className="semantic-node"><span>03</span><div><b>CONSTRAINT</b><small>R {parameters?.chamfer ?? 2}.0 mm · wall {parameters?.wall ?? 2.4} mm</small></div><i /></div>
+                  <div className="semantic-schema"><span>IR::V0.2</span><span>VALIDATED SCHEMA</span></div>
+                </div>
+              )}
               <div className="composer-footer">
                 <span><Command size={12} /> CTRL + ENTER</span>
                 {generating ? <button type="button" onClick={cancelGeneration}><X size={12} /> 取消任务</button> : <span>DETERMINISTIC CAD</span>}
@@ -471,7 +539,6 @@ function App() {
                 isOpen={measureOpen}
                 onClose={() => setMeasureOpen(false)}
                 modelId={result?.model_id ?? null}
-                result={result}
               />
 
               <div className="axis-gizmo" aria-hidden="true"><span className="axis-y">Y</span><span className="axis-x">X</span><span className="axis-z">Z</span><i /></div>
@@ -508,27 +575,35 @@ function App() {
               <VersionTabs items={history} activeId={activeId} onSelect={selectHistory} />
 
               <section className="manufacture-panel" aria-labelledby="manufacture-title">
-                <div className="manufacture-top">
-                  <div className="score-ring" style={{ '--score': `${Math.min(100, Math.max(0, dfmScore)) * 3.6}deg` } as React.CSSProperties}><span><b>{Number.isFinite(dfmScore) ? Math.round(dfmScore) : 96}</b><small>DFM</small></span></div>
-                  <div><span className="section-index">MANUFACTURABILITY</span><h3 id="manufacture-title">为真实世界而生</h3><p><ShieldCheck size={13} /> {result ? '内核校验已完成' : '等待真实几何校验'}</p></div>
-                </div>
-                <div className="manufacture-specs">
-                  <div><span>壁厚</span><b>{parameters?.wall ?? 2.4} mm</b></div><div><span>公差</span><b>{parameters?.tolerance ?? 0.2} mm</b></div><div><span>材料</span><b>{settings.material.toUpperCase()}</b></div>
-                </div>
+                {activeItem?.parentId ? (
+                  <div className="manufacture-top">
+                    <div><h3 id="manufacture-title">通孔校验已完成</h3><p><ShieldCheck size={13} /> 孔径、轴向贯通与体积已核对</p></div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="manufacture-top">
+                      <div className="score-ring" style={{ '--score': `${Math.min(100, Math.max(0, dfmScore)) * 3.6}deg` } as React.CSSProperties}><span><b>{Number.isFinite(dfmScore) ? Math.round(dfmScore) : 96}</b><small>DFM</small></span></div>
+                      <div><span className="section-index">MANUFACTURABILITY</span><h3 id="manufacture-title">为真实世界而生</h3><p><ShieldCheck size={13} /> {result ? '内核校验已完成' : '等待真实几何校验'}</p></div>
+                    </div>
+                    <div className="manufacture-specs">
+                      <div><span>壁厚</span><b>{parameters?.wall ?? 2.4} mm</b></div><div><span>公差</span><b>{parameters?.tolerance ?? 0.2} mm</b></div><div><span>材料</span><b>{settings.material.toUpperCase()}</b></div>
+                    </div>
+                  </>
+                )}
                 <div className="export-heading"><span>工业文件输出</span><button type="button" onClick={capture} aria-label="保存视口快照"><Expand size={14} /> PNG</button></div>
                 <div className="export-list">
-                  {(['step', 'stl', '3mf', 'glb'] as const).map((format, index) => (
+                  {availableExports(result).map(({ format, icon: Icon, label }) => (
                     <button key={format} type="button" onClick={() => void exportModel(format)}>
-                      <span className="file-icon">{index === 0 ? <Cuboid size={17} /> : index === 1 ? <Layers3 size={17} /> : index === 2 ? <Box size={17} /> : <FileBox size={17} />}</span>
-                      <span><b>{format.toUpperCase()}</b><small>{format === 'step' ? '参数化交换' : format === 'stl' ? '网格打印' : format === '3mf' ? '制造数据' : '实时预览'}</small></span>
+                      <span className="file-icon"><Icon size={17} /></span>
+                      <span><b>{format.toUpperCase()}</b><small>{label}</small></span>
                       <ArrowDownToLine size={15} />
                     </button>
                   ))}
-                  <button type="button" onClick={() => setDrawingOpen(true)} title="查看与导出 ISO 2D 标准矢量制图蓝图">
+                  {!activeItem?.parentId && result?.artifacts.stl && <button type="button" onClick={() => setDrawingOpen(true)} title="查看与导出 ISO 2D 标准矢量制图蓝图">
                     <span className="file-icon"><FileText size={17} /></span>
                     <span><b>BLUEPRINT</b><small>2D 矢量工程蓝图</small></span>
                     <ArrowDownToLine size={15} />
-                  </button>
+                  </button>}
                 </div>
               </section>
             </aside>

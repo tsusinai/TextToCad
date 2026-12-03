@@ -32,6 +32,7 @@ try:
     from .ir_repair import apply_patches, suggest_repairs
     from .ir_registry import operation_contracts
     from .feature_catalog import retrieve_feature_recipes
+    from .feature_metrics import brep_bounds
     from .agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
 except ImportError:  # pragma: no cover - direct backend module execution
     from legacy_adapter import legacy_design_ir_to_v2
@@ -41,6 +42,7 @@ except ImportError:  # pragma: no cover - direct backend module execution
     from ir_repair import apply_patches, suggest_repairs
     from ir_registry import operation_contracts
     from feature_catalog import retrieve_feature_recipes
+    from feature_metrics import brep_bounds
     from agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
 
 try:
@@ -163,8 +165,7 @@ class IRCompileRequest(BaseModel):
     # Optional mating/reference IR used for true two-entity clearance measurement.
     reference_ir: dict[str, Any] | None = None
     clearance_target_mm: float | None = Field(default=None, gt=0, le=1000)
-    # When true, the compiled shape is persisted as a downloadable GLB artifact
-    # (used by the frontend parametric re-compile panel).
+    # Persist downloadable GLB and STL artifacts for the parametric editors.
     persist: bool = False
 
 
@@ -2430,7 +2431,7 @@ def build_geometry(
 
 def _shape_metrics(shape: Any) -> dict[str, Any]:
     solid = shape.val()
-    bbox = solid.BoundingBox()
+    bbox = brep_bounds(solid)
     faces = solid.Faces()
     edges = solid.Edges()
     zero_area_faces = sum(1 for face in faces if abs(float(face.Area())) <= 1e-9)
@@ -2445,9 +2446,7 @@ def _shape_metrics(shape: Any) -> dict[str, Any]:
         "volume_mm3": round(float(solid.Volume()), 6),
         "surface_area_mm2": round(float(solid.Area()), 6),
         "bbox_mm": {
-            "x": round(float(bbox.xlen), 6),
-            "y": round(float(bbox.ylen), 6),
-            "z": round(float(bbox.zlen), 6),
+            axis: round(bbox[f"{axis}len"], 6) for axis in ("x", "y", "z")
         },
         "solid_count": len(shape.solids().vals()),
         "face_count": len(faces),
@@ -3554,7 +3553,7 @@ def repair_ir_endpoint(request: IRRepairRequest) -> dict[str, Any]:
 
 @app.post("/v1/ir/compile")
 def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
-    """Compile a generic v0.2 IR in memory and return kernel metrics."""
+    """Compile a generic IR and return kernel metrics, with optional artifact persistence."""
     try:
         normalized = validate_ir(request.ir)
     except IRValidationError as exc:
@@ -3680,7 +3679,10 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
                 raise RuntimeError("face-mapped GLB export produced no file")
             # The STL keeps /drawing able to render true projections for
             # recompiled models instead of falling back to the schematic.
-            cq.exporters.export(execution["shape"], str(target_dir / "model.stl"))
+            stl_path = target_dir / "model.stl"
+            cq.exporters.export(execution["shape"], str(stl_path))
+            if not stl_path.exists() or stl_path.stat().st_size == 0:
+                raise RuntimeError("STL export produced no file")
             manifest = {
                 "model_id": persisted_model_id,
                 "title": str((normalized.get("document") or {}).get("intent") or "parametric re-compile")[:80],
@@ -3703,6 +3705,7 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
             ) from exc
         persisted_artifacts = {
             "glb": f"/v1/models/{persisted_model_id}/download?format=glb",
+            "stl": f"/v1/models/{persisted_model_id}/download?format=stl",
         }
     return {
         "valid": True,

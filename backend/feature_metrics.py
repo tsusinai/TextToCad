@@ -13,6 +13,8 @@ from typing import Any
 
 try:
     from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
     OCCT_FEATURE_API = True
     OCCT_FEATURE_ERROR = ""
 except ImportError as exc:  # pragma: no cover - optional when CadQuery is absent
@@ -46,6 +48,18 @@ def _unit(vector: tuple[float, float, float]) -> tuple[float, float, float]:
     if length <= 1e-12:
         return (0.0, 0.0, 0.0)
     return tuple(round(item / length, 6) for item in vector)
+
+
+def brep_bounds(shape: Any) -> dict[str, float]:
+    """Measure the B-Rep without using triangulation cached by mesh exporters."""
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
+    xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+    return {
+        "xmin": xmin, "xmax": xmax, "xlen": xmax - xmin,
+        "ymin": ymin, "ymax": ymax, "ylen": ymax - ymin,
+        "zmin": zmin, "zmax": zmax, "zlen": zmax - zmin,
+    }
 
 
 def _bbox(shape: Any) -> dict[str, float]:
@@ -614,7 +628,7 @@ def measure_occt_features(shape: Any) -> dict[str, Any]:
         return empty
     try:
         solid = shape.val() if hasattr(shape, "val") and callable(shape.val) else shape
-        bounds = _bbox(solid)
+        bounds = brep_bounds(solid)
         cylindrical_faces: list[dict[str, Any]] = []
         planar_faces: list[dict[str, Any]] = []
         sloped_angles: list[float] = []
@@ -636,7 +650,7 @@ def measure_occt_features(shape: Any) -> dict[str, Any]:
             if surface_type.endswith("CYLINDER"):
                 cylinder = adaptor.Cylinder()
                 axis = _unit(_vector_tuple(cylinder.Axis().Direction()))
-                face_bbox = _bbox(face)
+                face_bbox = brep_bounds(face)
                 record = {
                     "radius_mm": round(float(cylinder.Radius()), 6),
                     "diameter_mm": round(float(cylinder.Radius()) * 2.0, 6),

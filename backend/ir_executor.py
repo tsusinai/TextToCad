@@ -20,9 +20,9 @@ _NODE_SHAPE_CACHE_LOCK = Lock()
 _MAX_SHAPE_CACHE_SIZE = 128
 
 try:
-    from .feature_metrics import measure_occt_features
+    from .feature_metrics import brep_bounds, measure_occt_features
 except ImportError:  # pragma: no cover - direct backend module execution
-    from feature_metrics import measure_occt_features
+    from feature_metrics import brep_bounds, measure_occt_features
 
 try:
     import cadquery as cq
@@ -1220,14 +1220,12 @@ def shape_metrics(shape: Any) -> dict[str, Any]:
     if cq is None:
         raise IRExecutionError("CadQuery is unavailable")
     solid = shape.val()
-    bbox = solid.BoundingBox()
+    bbox = brep_bounds(solid)
     metrics = {
         "volume_mm3": round(float(solid.Volume()), 6),
         "surface_area_mm2": round(float(solid.Area()), 6),
         "bbox_mm": {
-            "x": round(float(bbox.xlen), 6),
-            "y": round(float(bbox.ylen), 6),
-            "z": round(float(bbox.zlen), 6),
+            axis: round(bbox[f"{axis}len"], 6) for axis in ("x", "y", "z")
         },
         "solid_count": len(shape.solids().vals()),
         "face_count": len(solid.Faces()),

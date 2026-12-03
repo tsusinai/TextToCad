@@ -178,6 +178,19 @@ a { color: inherit; text-decoration: none; }
 .composer-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); font: 400 8px/1 "IBM Plex Mono", monospace; letter-spacing: .05em; color: var(--muted); }
 .composer-footer > span, .composer-footer button { display: flex; align-items: center; gap: 5px; }
 .composer-footer button { border: 0; padding: 0; background: none; color: var(--danger); cursor: pointer; font: inherit; }
+
+.hole-editor { display: grid; gap: 8px; margin: 8px 0 16px; padding: 14px; border: 1px solid var(--line-strong); background: var(--surface-2); }
+.hole-editor-heading, .hole-editor-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 12px; }
+.hole-editor-heading h3 { font-size: 14px; font-weight: 600; }
+.hole-editor-heading > span, .hole-editor label, .hole-editor-footer { color: var(--muted); font-size: 12px; }
+.hole-editor form { display: grid; gap: 6px; }
+.hole-editor input, .hole-editor select { width: 100%; min-width: 0; padding: 6px 8px; background: var(--surface-solid); border: 1px solid var(--line-strong); color: var(--ink); font-size: 13px; }
+.hole-editor-preview, .hole-editor-error { font-size: 12px; overflow-wrap: anywhere; }
+.hole-editor-preview code { color: var(--muted); font-size: 11px; }
+.hole-editor-error { color: var(--danger); }
+.hole-editor-apply { padding: 7px 10px; background: var(--acid); color: var(--acid-ink); font-size: 12px; font-weight: 600; cursor: pointer; }
+.hole-editor-apply:disabled { opacity: .5; cursor: default; }
+.hole-editor-footer button { color: var(--acid); text-decoration: underline; cursor: pointer; }
 .generation-progress { margin-top: 15px; padding: 12px; background: var(--acid-soft); border-left: 2px solid var(--acid); }
 .generation-progress > div:first-child, .progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .generation-progress span { font-size: 10px; color: var(--ink); }

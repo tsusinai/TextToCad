@@ -11,6 +11,7 @@ export interface CadViewportHandle {
   setView: (view: 'iso' | 'top' | 'front' | 'right') => void;
   zoom: (direction: 1 | -1) => void;
   capture: () => string | undefined;
+  prepareModel: (modelId: string, signal: AbortSignal) => Promise<void>;
 }
 
 interface Props {
@@ -52,6 +53,34 @@ function disposeObject(object: THREE.Object3D) {
       });
     }
   });
+}
+
+async function loadGlbModel(modelId: string, signal: AbortSignal) {
+  const buffer = await fetchGlb(modelId, signal);
+  const { scene } = await new GLTFLoader().parseAsync(buffer, '');
+  const wrapper = new THREE.Group();
+  scene.rotation.x = -Math.PI / 2;
+  wrapper.add(scene);
+  wrapper.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(wrapper);
+  const size = box.getSize(new THREE.Vector3());
+  const extent = Math.max(size.x, size.y, size.z);
+  if (signal.aborted || !Number.isFinite(extent) || extent <= 0) {
+    disposeObject(wrapper);
+    signal.throwIfAborted();
+    throw new Error('GLB 工件缺少有效几何。');
+  }
+  const center = box.getCenter(new THREE.Vector3());
+  const scale = 5.4 / Math.max(extent, .001);
+  wrapper.scale.setScalar(scale);
+  wrapper.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+  wrapper.traverse((child) => {
+    if (child instanceof THREE.Mesh) {
+      child.castShadow = true;
+      child.receiveShadow = true;
+    }
+  });
+  return wrapper;
 }
 
 function createDemoOrganizer() {
@@ -126,6 +155,7 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
 }, ref) {
   const mountRef = useRef<HTMLDivElement>(null);
   const contextRef = useRef<SceneContext | null>(null);
+  const preparedRef = useRef<{ modelId: string; model: THREE.Group } | null>(null);
   const optionsRef = useRef({ wireframe, xray, showGrid, autoRotate, generating, theme, sectionAxis, sectionDepth, sectionFlipped });
   const [ready, setReady] = useState(false);
   optionsRef.current = { wireframe, xray, showGrid, autoRotate, generating, theme, sectionAxis, sectionDepth, sectionFlipped };
@@ -161,6 +191,17 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
       if (!ctx) return undefined;
       ctx.renderer.render(ctx.scene, ctx.camera);
       return ctx.renderer.domElement.toDataURL('image/png');
+    },
+    prepareModel: async (modelId, signal) => {
+      if (!contextRef.current) throw new Error('三维视口尚未就绪。');
+      const model = await loadGlbModel(modelId, signal);
+      if (signal.aborted || !contextRef.current) {
+        disposeObject(model);
+        signal.throwIfAborted();
+        throw new Error('三维视口尚未就绪。');
+      }
+      if (preparedRef.current) disposeObject(preparedRef.current.model);
+      preparedRef.current = { modelId, model };
     },
   }));
 
@@ -255,7 +296,8 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
         renderer.clippingPlanes = [new THREE.Plane(normal, constant)];
       }
 
-      model.traverse((child) => {
+      const visibleModel = contextRef.current?.model ?? model;
+      visibleModel.traverse((child) => {
         if (!(child instanceof THREE.Mesh)) return;
         const materials = Array.isArray(child.material) ? child.material : [child.material];
         materials.forEach((material) => {
@@ -306,6 +348,8 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
       observer.disconnect();
       controls.dispose();
       contextRef.current = null;
+      if (preparedRef.current) disposeObject(preparedRef.current.model);
+      preparedRef.current = null;
       disposeObject(scene);
       renderer.dispose();
       renderer.domElement.remove();
@@ -320,35 +364,22 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
     if (!ctx) return;
     const controller = new AbortController();
     onLoadState?.(true);
-    fetchGlb(result.model_id, controller.signal)
-      .then((buffer) => new GLTFLoader().parseAsync(buffer, ''))
-      .then((gltf) => {
-        if (controller.signal.aborted) { disposeObject(gltf.scene); return; }
+    const staged = preparedRef.current;
+    preparedRef.current = null;
+    const prepared = staged?.modelId === result.model_id ? staged.model : null;
+    if (staged && !prepared) disposeObject(staged.model);
+    const loading = prepared ? Promise.resolve(prepared) : loadGlbModel(result.model_id, controller.signal);
+    loading
+      .then((model) => {
+        if (controller.signal.aborted) { disposeObject(model); return; }
         const current = contextRef.current;
-        if (!current) { disposeObject(gltf.scene); return; }
+        if (!current) { disposeObject(model); return; }
         current.scene.remove(current.model);
         disposeObject(current.model);
-        const wrapper = new THREE.Group();
-        const imported = gltf.scene;
-        imported.rotation.x = -Math.PI / 2;
-        wrapper.add(imported);
-        wrapper.updateMatrixWorld(true);
-        const box = new THREE.Box3().setFromObject(wrapper);
-        const size = box.getSize(new THREE.Vector3());
-        const center = box.getCenter(new THREE.Vector3());
-        const scale = 5.4 / Math.max(size.x, size.y, size.z, .001);
-        wrapper.scale.setScalar(scale);
-        wrapper.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
-        wrapper.traverse((child) => {
-          if (child instanceof THREE.Mesh) {
-            child.castShadow = true;
-            child.receiveShadow = true;
-          }
-        });
-        current.scene.add(wrapper);
-        current.model = wrapper;
+        current.scene.add(model);
+        current.model = model;
         current.applyAppearance();
-        setCameraView('iso');
+        if (!prepared) setCameraView('iso');
       })
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === 'AbortError') return;

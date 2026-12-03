@@ -1,4 +1,6 @@
 """Tests for the persist option of POST /v1/ir/compile (parametric re-compile)."""
+from copy import deepcopy
+from math import pi
 from pathlib import Path
 import shutil
 import sys
@@ -82,3 +84,55 @@ def test_compile_persist_glb_is_downloadable():
         assert download.content[:4] == b"glTF"
     finally:
         shutil.rmtree(target_dir, ignore_errors=True)
+
+
+@requires_kernel
+def test_axial_through_hole_edit_preserves_envelope(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(app, "ARTIFACT_ROOT", tmp_path)
+    ir = {
+        "schema_version": "0.2", "units": "mm",
+        "parameters": {"hole_radius": {"value": 6, "unit": "mm", "role": "dimension"}},
+        "nodes": [
+            {"id": "body", "kind": "primitive", "operation": "cylinder",
+             "parameters": {"radius": 16, "height": 35}},
+            {"id": "bore", "kind": "primitive", "operation": "cylinder",
+             "parameters": {"radius": "hole_radius", "height": 39, "position": [0, 0, -2]}},
+            {"id": "drilled", "kind": "feature", "operation": "cut", "inputs": ["body", "bore"]},
+        ],
+        "outputs": [{"id": "main", "node": "drilled"}],
+    }
+    revised_ir = deepcopy(ir)
+    revised_ir["parameters"]["hole_radius"]["value"] = 7
+    client = TestClient(app.app)
+    versions = []
+    # Retrying the same IR hits the node cache after GLB/STL tessellation.
+    for design, diameter in [(ir, 12), (revised_ir, 14), (revised_ir, 14)]:
+        response = client.post("/v1/ir/compile", json={"ir": design, "persist": True})
+        assert response.status_code == 200, response.text
+        compiled = response.json()
+        assert compiled["valid"] and compiled["output_quality"]["valid"]
+        metrics = compiled["metrics"]
+        assert metrics["valid_brep"] and metrics["solid_count"] == 1
+        assert metrics["bbox_mm"] == pytest.approx({"x": 32, "y": 32, "z": 35})
+        hole, = metrics["feature_metrics"]["hole_faces"]
+        assert hole["diameter_mm"] == pytest.approx(diameter)
+        assert [abs(value) for value in hole["axis"]] == pytest.approx([0, 0, 1])
+        assert hole["extent_mm"] == pytest.approx(35)
+        assert hole["area_mm2"] == pytest.approx(pi * diameter * 35)
+        formats = compiled["artifacts"]
+        assert set(formats) == {"glb", "stl"}
+        assert client.get(formats["glb"]).content[:4] == b"glTF"
+        stl = client.get(formats["stl"])
+        assert stl.is_success and len(stl.content) > 84
+        model_url = f"/v1/models/{compiled['model_id']}"
+        assert client.get(f"{model_url}/download?format=step").status_code == 404
+        assert client.get(f"{model_url}/measure").json()["volume_mm3"] == metrics["volume_mm3"]
+        versions.append((model_url, metrics["volume_mm3"]))
+
+    (original_url, original_volume), (revised_url, revised_volume), (retry_url, retry_volume) = versions
+    assert len({original_url, revised_url, retry_url}) == 3
+    assert revised_volume == retry_volume
+    assert original_volume - revised_volume == pytest.approx(pi * (7**2 - 6**2) * 35, abs=1e-6)
+    assert client.get(f"{original_url}/measure").json()["volume_mm3"] == original_volume
