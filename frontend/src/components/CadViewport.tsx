@@ -296,28 +296,40 @@ const CadViewport = forwardRef<CadViewportHandle, Props>(function CadViewport({
 
     const renderOnce = () => {
       renderer.render(scene, camera);
+      const buttons = holeButtons.current;
+      if (!buttons.size) return;
       const ctx = contextRef.current;
-      const projected: Array<{ button: HTMLButtonElement; x: number; y: number }> = [];
-      for (const hole of holesRef.current) {
-        const button = holeButtons.current.get(hole.cutterId);
-        if (!button) continue;
-        button.hidden = true;
-        if (!ctx?.cadFrame || ctx.modelId !== hole.modelId) continue;
-        // The opening shares the imported CAD frame, including its Z-up conversion and fit transform.
-        const point = ctx.cadFrame.localToWorld(new THREE.Vector3(...hole.mouth));
+      const projected = new Map<HTMLButtonElement, { x: number; y: number }>();
+      if (ctx?.cadFrame) {
+        const { clientWidth: width, clientHeight: height } = mount;
+        const point = new THREE.Vector3();
+        const toCamera = new THREE.Vector3();
         const normal = new THREE.Vector3(0, 0, 1).transformDirection(ctx.cadFrame.matrixWorld);
-        if (normal.dot(camera.position.clone().sub(point)) <= 0
-          || renderer.clippingPlanes.some((plane) => plane.distanceToPoint(point) < -1e-6)) continue;
-        point.project(camera);
-        if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1) continue;
-        projected.push({ button, x: (point.x + 1) * mount.clientWidth / 2, y: (1 - point.y) * mount.clientHeight / 2 });
+        for (const hole of holesRef.current) {
+          const button = buttons.get(hole.cutterId);
+          if (!button || ctx.modelId !== hole.modelId) continue;
+          // Use the imported CAD frame for the opening's Z-up conversion and fit transform.
+          ctx.cadFrame.localToWorld(point.set(...hole.mouth));
+          if (normal.dot(toCamera.subVectors(camera.position, point)) <= 0
+            || renderer.clippingPlanes.some((plane) => plane.distanceToPoint(point) < -1e-6)) continue;
+          point.project(camera);
+          if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1) continue;
+          projected.set(button, { x: (point.x + 1) * width / 2, y: (1 - point.y) * height / 2 });
+        }
       }
-      for (const mark of projected) {
-        mark.button.style.left = `${mark.x}px`;
-        mark.button.style.top = `${mark.y}px`;
-        mark.button.dataset.ambiguous = String(projected.some((other) => other !== mark
+      const visible = [...projected.values()];
+      for (const button of buttons.values()) {
+        const mark = projected.get(button);
+        const hidden = mark === undefined;
+        if (button.hidden !== hidden) button.hidden = hidden;
+        if (!mark) continue;
+        const left = `${mark.x}px`;
+        const top = `${mark.y}px`;
+        const ambiguous = String(visible.some((other) => other !== mark
           && Math.abs(other.x - mark.x) < HOLE_MARKER_SIZE && Math.abs(other.y - mark.y) < HOLE_MARKER_SIZE));
-        mark.button.hidden = false;
+        if (button.style.left !== left) button.style.left = left;
+        if (button.style.top !== top) button.style.top = top;
+        if (button.dataset.ambiguous !== ambiguous) button.dataset.ambiguous = ambiguous;
       }
     };
     const applyAppearance = () => {

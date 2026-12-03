@@ -71,7 +71,9 @@ export function findThroughHoles(result: ModelResult): { holes: ThroughHole[]; r
   const inspection = record(result.analysis?.studio_holes);
   if (!result.artifacts?.glb || !inspection) return { holes: [] };
   if (typeof inspection.reason === 'string') return { holes: [], reason: inspection.reason };
-  if (Array.isArray(inspection.targets) && inspection.targets.length > 0 && inspection.targets.length <= 2) {
+  const nodes = result.design_ir?.nodes;
+  if (Array.isArray(inspection.targets) && inspection.targets.length > 0 && Array.isArray(nodes)
+    && inspection.targets.length === nodes.length - 2) {
     const holes = inspection.targets.map((target) => resolveRegion(result, target));
     if (holes.every((hole) => hole !== null) && new Set(holes.map((hole) => hole.cutterId)).size === holes.length) return { holes };
   }
@@ -142,12 +144,14 @@ export function throughHoleRevision(base: ModelResult, hole: ThroughHole, diamet
     design_ir: compiled.design_ir,
   };
   const previous = findThroughHoles(base).holes;
-  const revised = findThroughHoles(result).holes;
-  if (!previous.some((target) => target.cutterId === hole.cutterId) || revised.length !== previous.length
-    || !previous.every((target) => revised.some((candidate) => candidate.cutterId === target.cutterId
-      && candidate.fieldPath === target.fieldPath && candidate.cutId === target.cutId
-      && candidate.mouth.every((coordinate, index) => near(coordinate, target.mouth[index]))
-      && near(candidate.diameter, target.cutterId === hole.cutterId ? diameter : target.diameter)))) {
+  const revised = new Map(findThroughHoles(result).holes.map((target) => [target.cutterId, target]));
+  if (!previous.some((target) => target.cutterId === hole.cutterId) || revised.size !== previous.length
+    || !previous.every((target) => {
+      const candidate = revised.get(target.cutterId);
+      return candidate && candidate.fieldPath === target.fieldPath && candidate.cutId === target.cutId
+        && candidate.mouth.every((coordinate, index) => Math.abs(coordinate - target.mouth[index]) <= 1e-5)
+        && near(candidate.diameter, target.cutterId === hole.cutterId ? diameter : target.diameter);
+    })) {
     throw new Error('重编译未能复核所选孔和其余孔的位置与直径。');
   }
   return result;

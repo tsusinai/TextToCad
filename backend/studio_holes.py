@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 import math
 import re
 from typing import Any
@@ -93,12 +94,23 @@ def _transformed(node: dict[str, Any]) -> bool:
     return any(node.get(key) or params.get(key) for key in ("mount", "rotation", "orientation"))
 
 
+def validate_hole_clearance(targets: list[HoleTarget], diameter_overrides: dict[str, float] | None = None) -> None:
+    """Check pairwise clearance using the verified opening centers."""
+    diameters = diameter_overrides or {}
+    for first, second in combinations(targets, 2):
+        center_distance = math.dist(first.mouth_mm[:2], second.mouth_mm[:2])
+        first_radius = diameters.get(first.cutter_id, first.diameter_mm) / 2
+        second_radius = diameters.get(second.cutter_id, second.diameter_mm) / 2
+        if center_distance <= first_radius + second_radius + 1e-5:
+            raise ValueError(f"孔口 {first.cutter_id} 与 {second.cutter_id} 相交或相切，请缩小孔径。")
+
+
 def inspect_holes(ir: dict[str, Any], metrics: dict[str, Any]) -> list[HoleTarget]:
     """Require a one-to-one mapping between plain Z cutters and full measured walls."""
     nodes, outputs = ir.get("nodes"), ir.get("outputs")
-    unsupported = "请选择由单一末端切削形成的一个或两个 Z 轴圆通孔。"
+    unsupported = "请选择由单一末端切削形成的独立 Z 轴圆通孔。"
     if (ir.get("schema_version") != "0.2" or ir.get("units") != "mm"
-        or not isinstance(nodes, list) or len(nodes) not in (3, 4)
+        or not isinstance(nodes, list) or len(nodes) < 3
         or not isinstance(outputs, list) or len(outputs) != 1):
         raise ValueError(unsupported)
     cut_id = _record(outputs[0]).get("node")
@@ -166,10 +178,7 @@ def inspect_holes(ir: dict[str, Any], metrics: dict[str, Any]) -> list[HoleTarge
         matched_walls.add(matches[0])
         targets.append(HoleTarget(cut_id, cutter_id, field_path, value_path, size_field, diameter,
                                   walls[matches[0]]["diameter_mm"], (*center, zmax)))
-    if len(targets) == 2:
-        first, second = targets
-        if math.dist(first.mouth_mm[:2], second.mouth_mm[:2]) <= (first.diameter_mm + second.diameter_mm) / 2 + 1e-5:
-            raise ValueError("两个孔口相交或相切，请改选分离的通孔。")
+    validate_hole_clearance(targets)
     return targets
 
 

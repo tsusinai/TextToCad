@@ -3,7 +3,7 @@
 Run with pytest and playwright installed. Set TEXTTOCAD_STUDIO_URL to the Studio
 URL including its ?backend= URL. TEXTTOCAD_CHROMIUM can select a local Chromium.
 Set TEXTTOCAD_STUDIO_ARTIFACT_ROOT to the test backend's temporary artifact
-directory to run the browser test with the generated two-hole fixtures.
+directory to run the browser tests with the generated multi-hole fixtures.
 """
 
 from copy import deepcopy
@@ -327,3 +327,105 @@ def test_two_hole_markers_require_unique_selection(monkeypatch):
         expect(panel.get_by_role("combobox")).to_have_count(0)
         expect(page.get_by_role("button", name=re.compile(r"^孔口 "))).to_have_count(0)
         assert len(requests) == 3
+
+
+def test_three_hole_project_edits_reopens_and_restores_without_reusing_selection(monkeypatch):
+    artifact_root = os.getenv("TEXTTOCAD_STUDIO_ARTIFACT_ROOT")
+    if not artifact_root:
+        pytest.skip("a temporary Studio artifact directory is required for the three-hole fixture")
+    helpers = runpy.run_path(str(Path(__file__).resolve().parents[2] / "backend" / "test_studio_hole_regions.py"))
+    original = helpers["seed_region_fixture"](monkeypatch, artifact_root, "three")
+    original_id = original["model_id"]
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as driver, driver.chromium.launch(
+        executable_path=os.getenv("TEXTTOCAD_CHROMIUM") or shutil.which("chromium"),
+        args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+              "--disable-gpu-compositing"],
+    ) as browser:
+        page = studio_page(browser)
+        expect = playwright.expect
+        expect.set_options(timeout=15000)
+        page.goto(studio_url, wait_until="domcontentloaded")
+        page.get_by_label("项目版本 ID").fill(original_id)
+        page.get_by_role("button", name="打开项目", exact=True).press("Enter")
+        panel = page.get_by_role("region", name="轴向通孔")
+        select = panel.get_by_label("切削节点")
+        diameter = panel.get_by_label("新直径（mm）")
+        apply = panel.get_by_role("button", name="编译并应用")
+        expect(select).to_be_enabled()
+        expect(select.get_by_role("option")).to_have_count(4)
+
+        def marker(cutter, size):
+            return page.get_by_role("button", name=f"孔口 {cutter} · Ø{size} mm", exact=True)
+
+        page.get_by_role("button", name="TOP", exact=True).press("Enter")
+        left, right, outer = (marker(cutter, 12) for cutter in ("hole_left", "hole_right", "hole_outer"))
+        for opening in (left, right, outer):
+            expect(opening).to_have_attribute("data-ambiguous", "false")
+        left.click(force=True)
+        expect(left).to_have_attribute("aria-pressed", "true")
+        expect(right).to_have_attribute("aria-pressed", "false")
+        expect(outer).to_have_attribute("aria-pressed", "false")
+        expect(panel.get_by_text(f"版本 {original_id[:8].upper()} · hole_left")).to_be_visible()
+
+        before_files = {path.name for path in Path(artifact_root).iterdir()}
+        diameter.fill("32")
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as rejected:
+            apply.press("Enter")
+        assert rejected.value.status == 422
+        expect(panel.get_by_role("alert")).to_contain_text("孔口 hole_left 与 hole_outer 相交或相切")
+        expect(left).to_have_attribute("aria-pressed", "true")
+        assert parse_qs(urlsplit(page.url).query)["project"] == [original_id]
+        assert {path.name for path in Path(artifact_root).iterdir()} == before_files
+
+        diameter.fill("14")
+        expect(panel.get_by_text("Ø12 mm → Ø14 mm")).to_be_visible()
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as compiled:
+            apply.press("Enter")
+        assert compiled.value.ok, compiled.value.text()
+        first = compiled.value.json()
+        assert first["metrics"]["bbox_mm"] == {"x": 64, "y": 64, "z": 12}
+        assert helpers["target_geometry"](first) == {
+            "hole_left": (14, [0, -12, 12]), "hole_right": (12, [0, 12, 12]), "hole_outer": (12, [18, 0, 12]),
+        }
+        expect(marker("hole_left", 14)).to_be_visible()
+        expect(select).to_have_value("")
+
+        page.reload(wait_until="domcontentloaded")
+        expect(marker("hole_left", 14)).to_be_visible()
+        expect(select).to_have_value("")
+        expect(diameter).to_have_count(0)
+        select.select_option("hole_outer")
+        expect(outer).to_have_attribute("aria-pressed", "true")
+        expect(panel.get_by_text(f"版本 {first['model_id'][:8].upper()} · hole_outer")).to_be_visible()
+        diameter.fill("10")
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as compiled:
+            apply.press("Enter")
+        assert compiled.value.ok, compiled.value.text()
+        second = compiled.value.json()
+        assert second["studio_revision"]["parent_id"] == first["model_id"]
+        assert second["studio_revision"]["cutter_id"] == "hole_outer"
+        assert second["metrics"]["bbox_mm"] == first["metrics"]["bbox_mm"]
+        assert helpers["target_geometry"](second) == {
+            **helpers["target_geometry"](first), "hole_outer": (10, [18, 0, 12]),
+        }
+
+        expect(marker("hole_outer", 10)).to_be_visible()
+        select.select_option("hole_right")
+        diameter.fill("13")
+        restore = panel.get_by_role("button", name="恢复上一版")
+        restore.press("Enter")
+        expect(outer).to_be_visible()
+        expect(select).to_have_value("")
+        expect(diameter).to_have_count(0)
+        expect(right).to_have_attribute("aria-pressed", "false")
+        restore.press("Enter")
+        expect(left).to_be_visible()
+        expect(select).to_have_value("")
+        location = parse_qs(urlsplit(page.url).query)
+        assert location["project"] == [second["model_id"]] and location["version"] == [original_id]
+        page.reload(wait_until="domcontentloaded")
+        for opening in (left, right, outer):
+            expect(opening).to_have_attribute("aria-pressed", "false")
+        expect(diameter).to_have_count(0)

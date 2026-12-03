@@ -34,7 +34,10 @@ try:
     from .ir_schema import IR_ID_PATTERN
     from .feature_catalog import retrieve_feature_recipes
     from .feature_metrics import brep_bounds
-    from .studio_holes import HoleTarget, describe_holes, inspect_holes, output_metrics as hole_output_metrics, same_ir, verify_hole_geometry
+    from .studio_holes import (
+        HoleTarget, describe_holes, inspect_holes, output_metrics as hole_output_metrics,
+        same_ir, validate_hole_clearance, verify_hole_geometry,
+    )
     from .agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
 except ImportError:  # pragma: no cover - direct backend module execution
     from legacy_adapter import legacy_design_ir_to_v2
@@ -46,7 +49,10 @@ except ImportError:  # pragma: no cover - direct backend module execution
     from ir_schema import IR_ID_PATTERN
     from feature_catalog import retrieve_feature_recipes
     from feature_metrics import brep_bounds
-    from studio_holes import HoleTarget, describe_holes, inspect_holes, output_metrics as hole_output_metrics, same_ir, verify_hole_geometry
+    from studio_holes import (
+        HoleTarget, describe_holes, inspect_holes, output_metrics as hole_output_metrics,
+        same_ir, validate_hole_clearance, verify_hole_geometry,
+    )
     from agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
 
 try:
@@ -3179,6 +3185,7 @@ def _through_hole_revision(
         owner[key] = replacement
         if not same_ir(expected, normalized):
             raise ValueError("only the selected cutter's size may change")
+        validate_hole_clearance(before, {target.cutter_id: diameter})
     except (IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"invalid through-hole revision: {exc}") from exc
     return {

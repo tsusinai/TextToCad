@@ -277,7 +277,7 @@ LLM patch 只允许这些操作：`set_parameter`、`replace_node_parameter`、`
 
 在视口点选与孔口对齐的标记，或用「切削节点」列表选择。当前标记高亮，编辑器显示版本、切削节点、字段路径和孔径变化。标记重叠时请旋转视角或用列表改选。应用、切换或重开版本后，Studio 会重新读取孔口证据并清除上一次选区。
 
-当前范围为单实体的末端布尔切削，支持一个或两个分离的 Z 轴直圆通孔。孔径可来自独立的命名尺寸或切削圆柱的字面值。OCCT 圆柱轴线、孔壁上下界和面积与 IR 切削节点一一对应，标记投影使用同一 CAD 坐标系。编译写入修订版之前，服务核对单字段差异、未选孔的孔径与位置、外形包围盒和体积差。重开仍使用已保存的原版与修订版 manifest。[Zoo 选区感知](https://zoo.dev/docs/zoo-design-studio/zookeeper#selection-awareness) · [Zoo 特征树](https://zoo.dev/docs/zoo-design-studio/features/workspace/feature-tree)
+当前范围为单个原语实体经一次末端布尔切削形成的独立 Z 轴直圆通孔，孔数受现有 IR 节点总数限制。孔径可来自独立的命名尺寸或切削圆柱的字面值。OCCT 圆柱轴线、孔壁上下界和面积与 IR 切削节点一一对应，标记投影使用同一 CAD 坐标系。编译前核对单字段差异及孔间间隙，孔口相交或相切时拒绝修订。保存前，服务复核全部孔的身份、位置和孔径，以及外形包围盒和体积差。重开仍使用已保存的原版与修订版 manifest。[Zoo 选区感知](https://zoo.dev/docs/zoo-design-studio/zookeeper#selection-awareness) · [Zoo 特征树](https://zoo.dev/docs/zoo-design-studio/features/workspace/feature-tree)
 - `GET /v1/models/{id}/ir` 返回生成结果中的最终 IR；完整修复与执行信息通过 manifest 获取。
 
 `auto` 策略先尝试 IR；IR 校验、约束修复或执行失败时，可以回退到 legacy 路径。响应的 `provenance` 同时写入 `requested_strategy=auto`、`effective_strategy=legacy`、稳定字段 `fallback_reason`（以及兼容字段 `ir_fallback_reason`），不能把回退结果伪装成 IR 成功。
