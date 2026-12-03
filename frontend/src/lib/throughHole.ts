@@ -126,13 +126,32 @@ export function patchThroughHole(hole: ThroughHole, diameter: number) {
   return ir;
 }
 
-export function throughHoleRevision(base: ModelResult, hole: ThroughHole, diameter: number, ir: RecordValue, compiled: IrCompileResult): ModelResult {
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((value, index) => sameJson(value, right[index]));
+  }
+  const a = record(left);
+  const b = record(right);
+  return Boolean(a && b && Object.keys(a).length === Object.keys(b).length
+    && Object.entries(a).every(([key, value]) => Object.hasOwn(b, key) && sameJson(value, b[key])));
+}
+
+export function throughHoleRevision(base: ModelResult, hole: ThroughHole, diameter: number, compiled: IrCompileResult): ModelResult {
   if (compiled?.valid !== true || compiled.output_node !== hole.cutId
     || compiled.constraints?.valid !== true || compiled.output_quality?.valid !== true) {
     throw new Error('重编译未通过约束和几何校验。');
   }
   const degradation = compiled.trace?.flatMap((entry) => entry.degraded_operations ?? [])[0];
   if (degradation) throw new Error(`内核执行降级。${degradation.reason}`);
+
+  const revision = compiled.studio_revision;
+  if (revision?.schema_version !== 1 || revision.kind !== 'through_hole'
+    || revision.parent_id !== base.model_id || revision.cutter_id !== hole.cutterId
+    || revision.field_path !== hole.fieldPath || revision.diameter_mm !== diameter
+    || !compiled.design_ir || !sameJson(patchThroughHole(hole, diameter), compiled.design_ir)) {
+    throw new Error('修订记录与原版 IR 或所选孔径不一致。');
+  }
 
   const measured = boreMetrics(compiled.metrics, diameter, hole.center);
   const { bbox, volume } = hole.metrics;
@@ -154,6 +173,6 @@ export function throughHoleRevision(base: ModelResult, hole: ThroughHole, diamet
     checks: { valid_brep: true, bbox_mm: compiled.metrics.bbox_mm },
     analysis: { output_metrics: [{ node: hole.cutId, metrics: compiled.metrics }] },
     artifacts,
-    design_ir: ir,
+    design_ir: compiled.design_ir,
   };
 }

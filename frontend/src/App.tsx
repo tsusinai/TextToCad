@@ -16,6 +16,8 @@ import MeasureHud from './components/MeasureHud';
 import SectionToolbar from './components/SectionToolbar';
 import ThroughHoleEditor from './components/ThroughHoleEditor';
 import { checkHealth, compileIr, downloadModel, generateModel } from './lib/api';
+import { isModelId, loadStudioProject, readProjectLocation, revisedItem, writeProjectLocation } from './lib/project';
+import type { ProjectLocation } from './lib/project';
 import { findThroughHole, patchThroughHole, throughHoleRevision } from './lib/throughHole';
 import type {
   GenerateSettings, GenerationProgress, HistoryItem, MaterialType,
@@ -91,6 +93,9 @@ function App() {
   const [result, setResult] = useState<ModelResult | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>(DEMO_HISTORY);
   const [activeId, setActiveId] = useState('demo-01');
+  const [projectDraft, setProjectDraft] = useState('');
+  const [openingProject, setOpeningProject] = useState(false);
+  const [projectError, setProjectError] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [wireframe, setWireframe] = useState(false);
   const [xray, setXray] = useState(false);
@@ -110,6 +115,7 @@ function App() {
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const generationRef = useRef<AbortController | null>(null);
   const holeEditRef = useRef<AbortController | null>(null);
+  const projectOpenRef = useRef<AbortController | null>(null);
   const generationSeq = useRef(0);
   const toastSeq = useRef(0);
 
@@ -176,6 +182,19 @@ function App() {
     holeEditRef.current = null;
   }, []);
 
+  const cancelProjectOpen = useCallback(() => {
+    if (!projectOpenRef.current) return;
+    projectOpenRef.current.abort();
+    projectOpenRef.current = null;
+    setOpeningProject(false);
+  }, []);
+
+  const rememberProject = useCallback((project: ProjectLocation | null) => {
+    writeProjectLocation(project);
+    setProjectDraft(project?.headId ?? '');
+    setProjectError('');
+  }, []);
+
   const handleGenerate = useCallback(async () => {
     const cleanPrompt = prompt.trim();
     if (cleanPrompt.length < 3) {
@@ -183,6 +202,7 @@ function App() {
       promptRef.current?.focus();
       return;
     }
+    cancelProjectOpen();
     cancelHoleEdit();
     generationRef.current?.abort();
     const controller = new AbortController();
@@ -206,6 +226,8 @@ function App() {
         if (sequence !== generationSeq.current) return;
         setResult(generated);
         setActiveId(generated.model_id);
+        rememberProject(isModelId(generated.model_id) && generated.artifacts.glb
+          ? { headId: generated.model_id, activeId: generated.model_id } : null);
         setHistory((current) => [{
           id: generated.model_id,
           title: generated.title || '未命名参数化模型',
@@ -231,6 +253,7 @@ function App() {
         if (sequence !== generationSeq.current) return;
         const id = `demo-${Date.now()}`;
         setActiveId(id);
+        rememberProject(null);
         setHistory((current) => [{ id, title: '本地演示样品', prompt: cleanPrompt, createdAt: Date.now(), process: settings.process, material: settings.material }, ...current].slice(0, 12));
         setProgress(100);
         setStage('交互演示完成 · 非工业文件');
@@ -251,17 +274,72 @@ function App() {
     } finally {
       window.clearTimeout(timeout);
       if (sequence === generationSeq.current) setGenerating(false);
+      if (generationRef.current === controller) generationRef.current = null;
     }
-  }, [backend, cancelHoleEdit, dismissToast, notify, onGenerationProgress, prompt, settings, verifyHealth]);
+  }, [backend, cancelHoleEdit, cancelProjectOpen, dismissToast, notify, onGenerationProgress, prompt, rememberProject, settings, verifyHealth]);
 
   const cancelGeneration = useCallback(() => {
     generationRef.current?.abort();
+    generationRef.current = null;
     generationSeq.current += 1;
     setGenerating(false);
     setStage('已取消生成');
     setToasts((current) => current.filter((toast) => toast.kind !== 'wait'));
     notify('info', '已停止当前任务', '参数与提示词已保留');
   }, [notify]);
+
+  const openProject = useCallback(async (project: ProjectLocation) => {
+    if (!isModelId(project.headId) || !isModelId(project.activeId)) {
+      setProjectError('请输入 32 位十六进制项目版本 ID。');
+      return;
+    }
+    cancelProjectOpen();
+    cancelHoleEdit();
+    if (generationRef.current) cancelGeneration();
+    const controller = new AbortController();
+    projectOpenRef.current = controller;
+    setOpeningProject(true);
+    setProjectError('');
+    const timeout = window.setTimeout(() => controller.abort(new Error('打开项目超时，请重试。')), 30000);
+    try {
+      const items = await loadStudioProject(project, controller.signal);
+      const selected = items.find((item) => item.id === project.activeId)!;
+      const viewport = viewportRef.current;
+      if (!viewport) throw new Error('三维视口尚未就绪。');
+      await viewport.prepareModel(selected.id, controller.signal);
+      controller.signal.throwIfAborted();
+
+      const restoredIds = new Set(items.map((item) => item.id));
+      setHistory((current) => [...items, ...current.filter((item) => !restoredIds.has(item.id))].slice(0, Math.max(12, items.length)));
+      setPrompt(selected.prompt);
+      setSettings((current) => ({ ...current, process: selected.process, material: selected.material }));
+      setResult(selected.result!);
+      setActiveId(selected.id);
+      setStage('历史几何已载入');
+      setProgress(100);
+      viewport.reset();
+      rememberProject(project);
+    } catch (error) {
+      if (projectOpenRef.current === controller && controller.signal.reason?.name !== 'AbortError') {
+        setProjectError(error instanceof Error ? error.message : '无法打开项目。');
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      if (projectOpenRef.current === controller) {
+        projectOpenRef.current = null;
+        setOpeningProject(false);
+      }
+    }
+  }, [cancelGeneration, cancelHoleEdit, cancelProjectOpen, rememberProject]);
+
+  useEffect(() => {
+    const project = readProjectLocation();
+    if (project) {
+      setProjectDraft(project.headId);
+      void openProject(project);
+    }
+    return () => projectOpenRef.current?.abort();
+  }, [openProject]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -285,6 +363,14 @@ function App() {
   }, [cancelHoleEdit]);
 
   const selectHistory = (item: HistoryItem) => {
+    if (item.result?.artifacts.glb) {
+      const project = readProjectLocation();
+      let ancestor = history.find((entry) => entry.id === project?.headId);
+      while (ancestor && ancestor.id !== item.id) ancestor = history.find((entry) => entry.id === ancestor?.parentId);
+      void openProject({ headId: ancestor && project ? project.headId : item.id, activeId: item.id });
+      return;
+    }
+    cancelProjectOpen();
     cancelHoleEdit();
     if (generating) cancelGeneration();
     setPrompt(item.prompt);
@@ -293,6 +379,7 @@ function App() {
     setActiveId(item.id);
     setStage(item.result ? '历史几何已载入' : '模板已载入 · 等待真实编译');
     setProgress(item.result ? 100 : 0);
+    rememberProject(null);
     viewportRef.current?.reset();
     notify('info', item.result ? '版本已恢复' : '创作模板已载入', item.result ? item.title : '点击生成以编译此参数组合');
   };
@@ -305,29 +392,22 @@ function App() {
     const base = activeItem;
     const viewport = viewportRef.current;
     if (!base?.result || !viewport || !hole || holeEditRef.current) return;
+    cancelProjectOpen();
     const controller = new AbortController();
     holeEditRef.current = controller;
     let timedOut = false;
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, 90000);
     try {
       const ir = patchThroughHole(hole, diameter);
-      const compiled = await compileIr(ir, controller.signal);
-      const revised = throughHoleRevision(base.result, hole, diameter, ir, compiled);
+      const compiled = await compileIr(ir, { parent_id: base.id, cutter_id: hole.cutterId }, controller.signal);
+      const revised = throughHoleRevision(base.result, hole, diameter, compiled);
       await viewport.prepareModel(revised.model_id, controller.signal);
       controller.signal.throwIfAborted();
-      const revision: HistoryItem = {
-        id: revised.model_id,
-        title: `${base.result.title} · Ø${diameter} mm`,
-        prompt: base.prompt,
-        process: base.process,
-        material: base.material,
-        createdAt: Date.now(),
-        parentId: base.id,
-        result: revised,
-      };
+      const revision = revisedItem(base, revised, diameter);
       setHistory((current) => [revision, base, ...current.filter((item) => item.id !== base.id)].slice(0, 12));
       setResult(revised);
       setActiveId(revision.id);
+      rememberProject({ headId: revision.id, activeId: revision.id });
       setStage('通孔重编译已应用');
     } catch (error) {
       if (timedOut) throw new Error('通孔重编译超时，请重试。');
@@ -571,8 +651,24 @@ function App() {
             </section>
 
             <aside className="inspector-column rise-in delay-3" aria-label="模型版本与制造信息">
-              <div className="version-heading"><div><span className="section-index">03 / ARCHIVE</span><h2>版本档案</h2></div><span>{String(history.length).padStart(2, '0')} OBJECTS</span></div>
-              <VersionTabs items={history} activeId={activeId} onSelect={selectHistory} />
+              <div className="archive-column">
+                <div className="version-heading"><div><span className="section-index">03 / ARCHIVE</span><h2>版本档案</h2></div><span>{String(history.length).padStart(2, '0')} OBJECTS</span></div>
+                <VersionTabs items={history} activeId={activeId} onSelect={selectHistory} />
+                <div className="project-reopen">
+                  <form onSubmit={(event) => {
+                    event.preventDefault();
+                    const id = projectDraft.trim();
+                    void openProject({ headId: id, activeId: id });
+                  }}>
+                    <label htmlFor="project-id">项目版本 ID</label>
+                    <input id="project-id" value={projectDraft} autoComplete="off" spellCheck={false}
+                      onChange={(event) => setProjectDraft(event.target.value)} />
+                    <button type="submit" disabled={openingProject || generating || !projectDraft.trim()}>打开项目</button>
+                  </form>
+                  {openingProject && <p role="status">正在核对版本和工件…</p>}
+                  {projectError && <p role="alert">项目未打开。{projectError}</p>}
+                </div>
+              </div>
 
               <section className="manufacture-panel" aria-labelledby="manufacture-title">
                 {activeItem?.parentId ? (

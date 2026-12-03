@@ -260,8 +260,18 @@ LLM patch 只允许这些操作：`set_parameter`、`replace_node_parameter`、`
 - `generation_strategy: "legacy" | "ir" | "auto"`，默认 `ir`；前端所有模式都发送 `ir`。`legacy` 只作为显式兼容路径，`auto` 只用于受控迁移。
 - `design_ir` 返回最终 v0.2 IR，manifest 同时保存修复历史、执行 trace 和 fallback provenance。
 - `POST /v1/ir/validate` 只做静态验证，不启动 CadQuery；`POST /v1/ir/plan` 使用同一套 LLM/原语规划器和 IR 归一化。
-- `POST /v1/ir/compile` 默认在内存中执行约束与 CadQuery 编译，并返回 `metrics`、`face_measurements` 和 `trace`。传入 `persist: true` 可保存 GLB、STL 和量测清单，并返回新 `model_id` 及工件下载地址。Studio 的通孔编辑在当前页面会话中保留原版与修订版供切换。
+- `POST /v1/ir/compile` 默认在内存中执行约束与 CadQuery 编译，并返回 `metrics`、`face_measurements` 和 `trace`。传入 `persist: true` 可保存 GLB、STL 和量测清单，并返回新 `model_id` 及工件下载地址。Studio 通孔编辑还传入 `through_hole` 的 `parent_id` 和 `cutter_id`。服务核对单字段改动，在修订版 manifest 中保存规范化 IR、修订记录、编译证据及工件摘要。
 - 面级 DFM 会明确区分 B-Rep 面距离、代理值、拔模方向和间隙 unknown。请求可携带 `mold_pull_direction: [x, y, z]` 用于注塑拔模检查，也可传 `reference_ir` 与 `clearance_target_mm` 对两个实体执行真实间隙测量。
+
+### Studio 通孔项目重开
+
+生成或应用通孔修订后，Studio 地址中的 `project` 记录当前版本链的末端。切换到原版时 `version` 记录正在查看的版本。刷新或重新打开该地址会恢复视口和版本档案；也可在版本档案中输入项目版本 ID 打开该版本及其父链。
+
+`GET /v1/models/{model_id}/manifest?reopen=true` 在同一几何服务和工件目录中读取记录，并校验所列下载文件的大小和 SHA-256。Studio 按父链复核每条修订与规范化 IR 的单字段差异、既有内核量测以及目标版本 GLB 的载入。重开失败时继续显示当前可用模型。项目链接依赖现有 `ARTIFACT_ROOT` 和 `ARTIFACT_TTL_SECONDS`，可读取最多 64 个版本。旧生成版只要保有兼容的 manifest 和工件即可重开；上轮会话中产生的旧修订缺少本轮的父链记录。
+
+- **Zookeeper** 将逐步修改与用户选区关联。本轮把切削节点及其字段路径和修订一起保存。对话式代理和 KCL 集成暂缓。[Zookeeper 用户指南](https://github.com/KittyCAD/documentation/blob/main/content/pages/docs/zoo-design-studio/zookeeper.mdx)
+- **FreeCAD** 把保存、重开、撤销和重算视为参数特征生命周期的一部分。本轮验证保存后的重开、恢复与失败路径。通用撤销栈和保存时重算暂缓。[FreeCAD 文档与几何指南](https://github.com/FreeCAD/FreeCAD/blob/main/contrib/guidelines/documents-and-geometry.md)
+- **Text2CAD** 使用有序 CAD 操作表示设计。本轮保留完整 IR 节点序列，并逐版本复核有明确目标的参数改动。模型权重、训练管线及向量格式暂缓。[Text2CAD 仓库](https://github.com/SadilKhan/Text2CAD)
 - `GET /v1/models/{id}/ir` 返回生成结果中的最终 IR；完整修复与执行信息通过 manifest 获取。
 
 `auto` 策略先尝试 IR；IR 校验、约束修复或执行失败时，可以回退到 legacy 路径。响应的 `provenance` 同时写入 `requested_strategy=auto`、`effective_strategy=legacy`、稳定字段 `fallback_reason`（以及兼容字段 `ir_fallback_reason`），不能把回退结果伪装成 IR 成功。

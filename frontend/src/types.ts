@@ -69,6 +69,17 @@ export interface IrCompileResult {
   constraints: { valid: boolean };
   output_quality: { valid: boolean };
   trace: Array<{ id: string; degraded_operations?: Array<{ reason: string }> }>;
+  design_ir?: Record<string, unknown>;
+  studio_revision?: StudioRevision;
+}
+
+export interface StudioRevision {
+  schema_version: 1;
+  kind: 'through_hole';
+  parent_id: string;
+  cutter_id: string;
+  field_path: string;
+  diameter_mm: number;
 }
 
 export interface ToastItem {

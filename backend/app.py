@@ -31,6 +31,7 @@ try:
     from .ir_constraints import solve_constraints
     from .ir_repair import apply_patches, suggest_repairs
     from .ir_registry import operation_contracts
+    from .ir_schema import IR_ID_PATTERN
     from .feature_catalog import retrieve_feature_recipes
     from .feature_metrics import brep_bounds
     from .agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
@@ -41,6 +42,7 @@ except ImportError:  # pragma: no cover - direct backend module execution
     from ir_constraints import solve_constraints
     from ir_repair import apply_patches, suggest_repairs
     from ir_registry import operation_contracts
+    from ir_schema import IR_ID_PATTERN
     from feature_catalog import retrieve_feature_recipes
     from feature_metrics import brep_bounds
     from agent_contracts import extract_requirement_spec, make_repair_report, verify_requirement_spec
@@ -158,6 +160,11 @@ class IRValidationRequest(BaseModel):
     ir: dict[str, Any]
 
 
+class ThroughHoleEdit(BaseModel):
+    parent_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    cutter_id: str = Field(pattern=IR_ID_PATTERN)
+
+
 class IRCompileRequest(BaseModel):
     ir: dict[str, Any]
     # Optional mold pull direction for face-level draft analysis; defaults to +Z.
@@ -167,6 +174,7 @@ class IRCompileRequest(BaseModel):
     clearance_target_mm: float | None = Field(default=None, gt=0, le=1000)
     # Persist downloadable GLB and STL artifacts for the parametric editors.
     persist: bool = False
+    through_hole: ThroughHoleEdit | None = None
 
 
 class IRRepairRequest(BaseModel):
@@ -3077,6 +3085,112 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+MODEL_FILE_SUFFIXES = {"step": ".step", "stl": ".stl", "3mf": ".3mf", "glb": ".glb", "glb_entities": "_entities.glb"}
+STUDIO_REVISION_VERSION = 1
+
+
+def _artifact_digest(path: Path) -> dict[str, Any]:
+    return {"bytes": path.stat().st_size, "sha256": _sha256_file(path)}
+
+
+def _ir_digest(ir: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(ir, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _read_model_manifest(model_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-f]{32}", model_id):
+        raise HTTPException(status_code=400, detail="invalid model id")
+    try:
+        manifest = json.loads((ARTIFACT_ROOT / model_id / "manifest.json").read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="model not found") from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="model manifest unreadable") from exc
+    if not isinstance(manifest, dict):
+        raise HTTPException(status_code=422, detail="model manifest must be an object")
+    return manifest
+
+
+def _reopen_manifest(model_id: str) -> dict[str, Any]:
+    manifest = _read_model_manifest(model_id)
+    ir = manifest.get("design_ir")
+    revision = manifest.get("studio_revision")
+    formats = manifest.get("formats")
+    metadata = manifest.get("artifact_metadata")
+    metrics = manifest.get("geometry_metrics")
+    if (manifest.get("model_id") != model_id or manifest.get("units") != "mm"
+        or not isinstance(ir, dict) or ir.get("schema_version") not in ("0.2", "0.3") or ir.get("units") != "mm"
+        or not isinstance(metrics, dict) or metrics.get("valid_brep") is not True
+        or not isinstance(formats, list) or "glb" not in formats or not isinstance(metadata, dict)):
+        raise HTTPException(status_code=422, detail="incompatible Studio model manifest")
+    if "studio_revision" in manifest and (
+        not isinstance(revision, dict) or revision.get("schema_version") != STUDIO_REVISION_VERSION
+        or revision.get("kind") != "through_hole" or "stl" not in formats
+        or revision.get("ir_sha256") != _ir_digest(ir)
+    ):
+        raise HTTPException(status_code=422, detail="incompatible Studio revision record")
+
+    artifacts = {}
+    for name, suffix in MODEL_FILE_SUFFIXES.items():
+        if name not in formats:
+            continue
+        expected = metadata.get(name)
+        try:
+            actual = _artifact_digest(ARTIFACT_ROOT / model_id / f"model{suffix}")
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail=f"missing or unreadable model artifact: {name}") from exc
+        if (not isinstance(expected, dict) or actual["bytes"] <= 0
+            or any(actual[key] != expected.get(key) for key in actual)):
+            raise HTTPException(status_code=422, detail=f"model artifact differs from manifest: {name}")
+        artifacts[name] = f"/v1/models/{model_id}/download?format={name}"
+    return {**manifest, "artifacts": artifacts}
+
+
+def _through_hole_revision(edit: ThroughHoleEdit, normalized: dict[str, Any]) -> dict[str, Any]:
+    parent = _reopen_manifest(edit.parent_id)
+    try:
+        expected = validate_ir(parent["design_ir"])
+        if expected["schema_version"] != "0.2" or len(expected["nodes"]) != 3:
+            raise ValueError("a three-node v0.2 through-hole IR is required")
+        output, = expected["outputs"]
+        cut = next(node for node in expected["nodes"] if node["id"] == output["node"])
+        if cut["operation"] != "cut" or len(cut["inputs"]) != 2 or cut["inputs"][1] != edit.cutter_id:
+            raise ValueError("the requested cutter is not the output cut's tool")
+        index = next(i for i, node in enumerate(expected["nodes"]) if node["id"] == edit.cutter_id)
+        cutter = expected["nodes"][index]
+        if cutter["operation"] != "cylinder" or cutter["kind"] != "primitive":
+            raise ValueError("the requested cutter must be a cylindrical primitive")
+        params = cutter["parameters"]
+        key = "radius" if params.get("radius") is not None else "diameter"
+        diameter_factor = 2 if key == "radius" else 1
+        reference = params[key]
+        if isinstance(reference, str):
+            name = reference.strip()
+            owner = expected["parameters"][name]
+            replacement = normalized["parameters"][name]["value"]
+            key = "value"
+            field_path = f"parameters.{name}.value"
+        else:
+            owner = params
+            replacement = normalized["nodes"][index]["parameters"][key]
+            field_path = f"nodes[{index}].parameters.{key}"
+        before = owner[key]
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in (before, replacement)):
+            raise ValueError("the cutter size must be a finite positive number")
+        owner[key] = replacement
+        diameter = replacement * diameter_factor
+        if not math.isfinite(diameter) or before == replacement or expected != normalized:
+            raise ValueError("only the selected cutter's size may change")
+    except (IndexError, KeyError, OverflowError, StopIteration, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"invalid through-hole revision: {exc}") from exc
+    return {
+        "schema_version": STUDIO_REVISION_VERSION, "kind": "through_hole",
+        "parent_id": edit.parent_id, "cutter_id": edit.cutter_id, "field_path": field_path,
+        "diameter_mm": diameter,
+        "ir_sha256": _ir_digest(normalized),
+    }
+
+
 def _export_face_mapped_glb(shape: Any, glb_path: Path) -> dict[str, Any] | None:
     """Export one GLB node per OCCT face so selector indices survive the preview boundary."""
     if trimesh is None:
@@ -3328,8 +3442,7 @@ def _write_artifacts(
         **preview_files,
     }.items():
         artifact_metadata[format_name] = {
-            "bytes": path.stat().st_size,
-            "sha256": _sha256_file(path),
+            **_artifact_digest(path),
             "units": "mm",
             "axis": "Z-up",
         }
@@ -3562,6 +3675,11 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
             "schema_version": "0.2",
             "issues": exc.issues,
         }) from exc
+    revision = None
+    if request.through_hole is not None:
+        if not request.persist:
+            raise HTTPException(status_code=422, detail="a through-hole revision requires persist=true")
+        revision = _through_hole_revision(request.through_hole, normalized)
     constraint_report = solve_constraints(normalized, process_profile=PROCESS_PROFILES.get(normalized.get("process", "fdm")))
     if not constraint_report["valid"]:
         raise HTTPException(status_code=422, detail={
@@ -3693,6 +3811,20 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
                     "source": "/v1/ir/compile",
                 },
             }
+            if revision is not None:
+                manifest.update({
+                    "design_ir": normalized,
+                    "studio_revision": revision,
+                    "compile_validation": {
+                        "valid": True,
+                        "output_node": execution["output_node"],
+                        "constraints": {"valid": constraint_report["valid"]},
+                        "output_quality": {"valid": output_quality["valid"]},
+                        "trace": execution["trace"],
+                    },
+                    "formats": ["glb", "stl"],
+                    "artifact_metadata": {"glb": _artifact_digest(glb_path), "stl": _artifact_digest(stl_path)},
+                })
             (target_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         except HTTPException:
             shutil.rmtree(target_dir, ignore_errors=True)
@@ -3723,6 +3855,7 @@ def compile_ir_endpoint(request: IRCompileRequest) -> dict[str, Any]:
         "trace": execution["trace"],
         "model_id": persisted_model_id,
         "artifacts": persisted_artifacts,
+        **({"design_ir": normalized, "studio_revision": revision} if revision is not None else {}),
     }
 
 
@@ -4581,13 +4714,8 @@ def get_analysis(model_id: str) -> dict[str, Any]:
 
 
 @app.get("/v1/models/{model_id}/manifest")
-def get_manifest(model_id: str) -> dict[str, Any]:
-    if not re.fullmatch(r"[0-9a-f]{32}", model_id):
-        raise HTTPException(status_code=400, detail="invalid model id")
-    manifest_path = ARTIFACT_ROOT / model_id / "manifest.json"
-    if not manifest_path.exists():
-        raise HTTPException(status_code=404, detail="model not found")
-    return json.loads(manifest_path.read_text(encoding="utf-8"))
+def get_manifest(model_id: str, reopen: bool = False) -> dict[str, Any]:
+    return _reopen_manifest(model_id) if reopen else _read_model_manifest(model_id)
 
 
 @app.get("/v1/models/{model_id}/download")
@@ -4597,8 +4725,7 @@ def download_model(
 ) -> FileResponse:
     if not re.fullmatch(r"[0-9a-f]{32}", model_id):
         raise HTTPException(status_code=400, detail="invalid model id")
-    suffixes = {"step": ".step", "stl": ".stl", "3mf": ".3mf", "glb": ".glb", "glb_entities": "_entities.glb"}
-    file_path = ARTIFACT_ROOT / model_id / f"model{suffixes[format]}"
+    file_path = ARTIFACT_ROOT / model_id / f"model{MODEL_FILE_SUFFIXES[format]}"
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="model artifact not found")
     media_type = {

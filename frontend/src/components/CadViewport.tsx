@@ -57,7 +57,11 @@ function disposeObject(object: THREE.Object3D) {
 
 async function loadGlbModel(modelId: string, signal: AbortSignal) {
   const buffer = await fetchGlb(modelId, signal);
-  const { scene } = await new GLTFLoader().parseAsync(buffer, '');
+  const manager = new THREE.LoadingManager().setURLModifier((url) => {
+    if (url.startsWith(`blob:${window.location.origin}/`)) return url;
+    throw new Error('GLB 工件必须内嵌所需资源。');
+  });
+  const { scene } = await new GLTFLoader(manager).parseAsync(buffer, '');
   const wrapper = new THREE.Group();
   scene.rotation.x = -Math.PI / 2;
   wrapper.add(scene);

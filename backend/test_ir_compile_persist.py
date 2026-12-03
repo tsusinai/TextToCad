@@ -1,5 +1,6 @@
 """Tests for the persist option of POST /v1/ir/compile (parametric re-compile)."""
 from copy import deepcopy
+import json
 from math import pi
 from pathlib import Path
 import shutil
@@ -136,3 +137,76 @@ def test_axial_through_hole_edit_preserves_envelope(tmp_path, monkeypatch):
     assert revised_volume == retry_volume
     assert original_volume - revised_volume == pytest.approx(pi * (7**2 - 6**2) * 35, abs=1e-6)
     assert client.get(f"{original_url}/measure").json()["volume_mm3"] == original_volume
+
+
+@requires_kernel
+def test_studio_revision_manifest_reopens_exact_ir_and_artifacts(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(app, "ARTIFACT_ROOT", tmp_path)
+    monkeypatch.setattr(app, "LLM_API_KEY", None)
+    client = TestClient(app.app)
+    generated = client.post("/v1/models", json={"prompt": "直径24mm、高35mm的圆柱体，带Z轴中心通孔。"})
+    assert generated.is_success, generated.text
+    original = generated.json()
+    parent_id = original["model_id"]
+    parent_url = f"/v1/models/{parent_id}/manifest?reopen=true"
+    parent = client.get(parent_url).json()
+    assert parent["design_ir"] == original["design_ir"]
+    assert parent["artifacts"]["step"] == original["artifacts"]["step"]
+
+    edited = deepcopy(original["design_ir"])
+    edited["parameters"]["hole_radius"]["value"] = 7
+    request = {"ir": edited, "persist": True, "through_hole": {"parent_id": parent_id, "cutter_id": "hole_cylinder"}}
+    extra_change = deepcopy(request)
+    extra_change["ir"]["parameters"]["height"]["value"] += 1
+    invalid = client.post("/v1/ir/compile", json=extra_change)
+    assert invalid.status_code == 422
+    assert "only the selected cutter" in invalid.json()["detail"]
+    assert list(tmp_path.iterdir()) == [tmp_path / parent_id]
+
+    compiled = client.post("/v1/ir/compile", json=request)
+    assert compiled.is_success, compiled.text
+    revised = compiled.json()
+    revision_id = revised["model_id"]
+    revision_url = f"/v1/models/{revision_id}/manifest?reopen=true"
+
+    def reject_execution(*args, **kwargs):
+        pytest.fail("reopen should only read persisted evidence and artifacts")
+
+    monkeypatch.setattr(app, "execute_ir", reject_execution)
+    archived = client.get(revision_url)
+    assert archived.is_success, archived.text
+    archive = archived.json()
+    assert archive["design_ir"] == revised["design_ir"] == edited
+    assert archive["studio_revision"] == revised["studio_revision"]
+    assert archive["studio_revision"] == {
+        "schema_version": 1, "kind": "through_hole", "parent_id": parent_id, "cutter_id": "hole_cylinder",
+        "field_path": "parameters.hole_radius.value", "diameter_mm": 14, "ir_sha256": app._ir_digest(edited),
+    }
+    assert archive["geometry_metrics"]["feature_metrics"]["hole_diameters_mm"] == [14.0]
+    assert archive["compile_validation"]["constraints"]["valid"]
+    assert archive["compile_validation"]["output_quality"]["valid"]
+    assert archive["artifacts"] == revised["artifacts"]
+    assert client.get(parent_url).json() == parent
+
+    manifest_path = tmp_path / revision_id / "manifest.json"
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    record = json.loads(manifest_text)
+    record["studio_revision"]["schema_version"] = 2
+    manifest_path.write_text(json.dumps(record), encoding="utf-8")
+    assert client.get(revision_url).status_code == 422
+
+    record["studio_revision"]["schema_version"] = 1
+    record["design_ir"]["parameters"]["hole_radius"]["value"] = 8
+    manifest_path.write_text(json.dumps(record), encoding="utf-8")
+    assert client.get(revision_url).status_code == 422
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+
+    stl = tmp_path / revision_id / "model.stl"
+    data = stl.read_bytes()
+    stl.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    assert client.get(revision_url).status_code == 422
+    stl.unlink()
+    assert client.get(revision_url).status_code == 404
+    assert client.get(parent_url).is_success

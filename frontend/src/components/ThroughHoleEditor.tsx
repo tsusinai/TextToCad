@@ -65,10 +65,7 @@ export default function ThroughHoleEditor({ hole, onApply, onRestore }: Props) {
           </button>
         </form>
       )}
-      <div className="hole-editor-footer">
-        <small>版本可在本次页面会话恢复。</small>
-        {onRestore && <button type="button" onClick={onRestore}>恢复上一版</button>}
-      </div>
+      {onRestore && <div className="hole-editor-footer"><button type="button" onClick={onRestore}>恢复上一版</button></div>}
     </section>
   );
 }

@@ -1,4 +1,4 @@
-import type { GenerateSettings, GenerationProgress, IrCompileResult, MeasureResult, ModelResult } from '../types';
+import type { GenerateSettings, GenerationProgress, IrCompileResult, MeasureResult, ModelResult, StudioRevision } from '../types';
 
 const queryBackend = new URLSearchParams(window.location.search).get('backend');
 const globalConfig = window as Window & {
@@ -101,19 +101,27 @@ export async function generateModel(
   }
 }
 
-export async function compileIr(ir: Record<string, unknown>, signal: AbortSignal): Promise<IrCompileResult> {
+export async function compileIr(
+  ir: Record<string, unknown>, throughHole: Pick<StudioRevision, 'parent_id' | 'cutter_id'>, signal: AbortSignal,
+): Promise<IrCompileResult> {
   const response = await backendFetch('/v1/ir/compile', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ir, persist: true }),
+    body: JSON.stringify({ ir, persist: true, through_hole: throughHole }),
     signal,
   });
   if (!response.ok) throw await errorFrom(response);
   return response.json();
 }
 
+export async function fetchReopenManifest(modelId: string, signal: AbortSignal): Promise<unknown> {
+  const response = await backendFetch(`/v1/models/${modelId}/manifest?reopen=true`, { signal, redirect: 'error' });
+  if (!response.ok) throw await errorFrom(response);
+  return response.json();
+}
+
 export async function fetchGlb(modelId: string, signal?: AbortSignal) {
-  const response = await backendFetch(`/v1/models/${modelId}/download?format=glb`, { signal });
+  const response = await backendFetch(`/v1/models/${modelId}/download?format=glb`, { signal, redirect: 'error' });
   if (!response.ok) throw await errorFrom(response);
   return response.arrayBuffer();
 }

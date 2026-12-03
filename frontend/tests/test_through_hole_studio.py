@@ -8,6 +8,7 @@ from copy import deepcopy
 import os
 import re
 import shutil
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -15,7 +16,14 @@ studio_url = os.getenv("TEXTTOCAD_STUDIO_URL")
 pytestmark = pytest.mark.skipif(not studio_url, reason="TEXTTOCAD_STUDIO_URL must point to a running Studio")
 
 
-def test_apply_and_restore_axial_through_hole():
+def studio_page(browser):
+    page = browser.new_page(reduced_motion="reduce", locale="zh-CN", viewport={"width": 1024, "height": 768})
+    page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
+    page.add_init_script("window.requestAnimationFrame = () => 0; window.cancelAnimationFrame = () => {};")
+    return page
+
+
+def test_apply_reopen_and_restore_axial_through_hole():
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as driver, driver.chromium.launch(
         executable_path=os.getenv("TEXTTOCAD_CHROMIUM") or shutil.which("chromium"),
@@ -23,9 +31,7 @@ def test_apply_and_restore_axial_through_hole():
         args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
               "--disable-gl-drawing-for-tests", "--disable-gpu-compositing"],
     ) as browser:
-        page = browser.new_page(reduced_motion="reduce", locale="zh-CN", viewport={"width": 1024, "height": 768})
-        page.route("https://fonts.googleapis.com/**", lambda route: route.abort())
-        page.add_init_script("window.requestAnimationFrame = () => 0; window.cancelAnimationFrame = () => {};")
+        page = studio_page(browser)
         expect = playwright.expect
         expect.set_options(timeout=30000)
         page.goto(studio_url, wait_until="domcontentloaded")
@@ -39,7 +45,10 @@ def test_apply_and_restore_axial_through_hole():
         original = page.request.get(f"{queued.value.url}/{job}").json()["result"]
         original_id = original["model_id"]
         current_id = page.locator(".model-name > span")
+        assert parse_qs(urlsplit(page.url).query)["project"] == [original_id]
+        page.reload(wait_until="domcontentloaded")
         expect(current_id).to_have_text(f"ID {original_id[:8].upper()}")
+        expect(panel.get_by_text("当前 Ø12 mm · Z 轴")).to_be_visible()
         baseline_exports = page.locator(".export-list")
         expect(baseline_exports.get_by_role("button", name=re.compile(r"^STEP"))).to_be_visible()
         page.get_by_role("button", name="CAD 尺寸量测").press("Enter")
@@ -109,7 +118,9 @@ def test_apply_and_restore_axial_through_hole():
 
         edited = deepcopy(original["design_ir"])
         edited["parameters"]["hole_radius"]["value"] = 7
-        assert compile_response.value.request.post_data_json == {"ir": edited, "persist": True}
+        assert compile_response.value.request.post_data_json == {
+            "ir": edited, "persist": True, "through_hole": {"parent_id": original_id, "cutter_id": "hole_cylinder"},
+        }
         assert compile_response.value.ok
         revised = compile_response.value.json()
         assert revised["metrics"]["feature_metrics"]["hole_diameters_mm"] == [14.0]
@@ -132,14 +143,63 @@ def test_apply_and_restore_axial_through_hole():
             data = file.value.path().read_bytes()
             assert data.startswith(b"glTF") if format_name == "GLB" else len(data) > 84
 
+        revision_id = revised["model_id"]
+        project_url = page.url
+        assert parse_qs(urlsplit(project_url).query)["project"] == [revision_id]
+        page.reload(wait_until="domcontentloaded")
+        expect(change_applied).to_be_visible()
+        expect(current_id).to_have_text(f"ID {revision_id[:8].upper()}")
+        expect(page.get_by_role("button", name=f"打开版本 {original['title']}", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name=re.compile(r"打开版本 .*Ø14 mm"))).to_be_visible()
+
+        project_id = page.get_by_label("项目版本 ID")
+        open_project = page.get_by_role("button", name="打开项目", exact=True)
+        project_error = page.locator(".project-reopen").get_by_role("alert")
+
+        project_id.fill("https://example.invalid/model")
+        open_project.press("Enter")
+        expect(project_error).to_contain_text("32 位十六进制")
+        project_id.fill("a" * 32)
+        open_project.press("Enter")
+        expect(project_error).to_contain_text("model not found")
+        expect(change_applied).to_be_visible()
+        assert page.url == project_url
+
+        def incompatible_revision(route):
+            response = route.fetch()
+            record = response.json()
+            record["studio_revision"]["schema_version"] = 2
+            route.fulfill(response=response, json=record)
+
+        revision_manifest = re.compile(rf"/v1/models/{revision_id}/manifest\?reopen=true$")
+        page.route(revision_manifest, incompatible_revision)
+        project_id.fill(revision_id)
+        open_project.press("Enter")
+        expect(project_error).to_contain_text("不兼容的通孔修订记录")
+        expect(current_id).to_have_text(f"ID {revision_id[:8].upper()}")
+        assert page.url == project_url
+        page.unroute(revision_manifest, incompatible_revision)
+
+        page.route(glb_path, reject_glb)
+        panel.get_by_role("button", name="恢复上一版").press("Enter")
+        expect(project_error).to_contain_text("测试 GLB 不可用")
+        expect(change_applied).to_be_visible()
+        assert page.url == project_url
+        page.unroute(glb_path, reject_glb)
+
         panel.get_by_role("button", name="恢复上一版").press("Enter")
         expect(panel.get_by_text("当前 Ø12 mm · Z 轴")).to_be_visible()
         expect(current_id).to_have_text(f"ID {original_id[:8].upper()}")
+        page.get_by_role("button", name="CAD 尺寸量测").press("Enter")
         expect(hud.get_by_text("B-Rep 有效")).to_be_visible()
         with page.expect_download() as step:
             baseline_exports.get_by_role("button", name=re.compile(r"^STEP")).press("Enter")
         assert step.value.path().read_bytes().startswith(b"ISO-10303-21")
 
-        page.reload(wait_until="domcontentloaded")
-        expect(page.get_by_role("button", name="生成三维模型")).to_be_visible()
-        expect(panel).to_have_count(0)
+        address = parse_qs(urlsplit(page.url).query)
+        assert address["project"] == [revision_id] and address["version"] == [original_id]
+        reopened = studio_page(browser)
+        reopened.goto(page.url, wait_until="domcontentloaded")
+        expect(reopened.get_by_text("当前 Ø12 mm · Z 轴")).to_be_visible()
+        reopened.get_by_role("button", name=re.compile(r"打开版本 .*Ø14 mm")).press("Enter")
+        expect(reopened.get_by_text("当前 Ø14 mm · Z 轴")).to_be_visible()
