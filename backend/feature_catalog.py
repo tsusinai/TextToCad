@@ -19,9 +19,8 @@ FEATURE_RECIPES: tuple[dict[str, Any], ...] = (
         "intent": "drill repeated through holes around a body",
         "graph": [
             "body (existing solid)",
-            "cylinder cutter at the first pitch-circle position",
-            "polar_pattern(cutter, count, axis=[0,0,1])",
-            "cut(body, patterned cutters)",
+            "XY cylinder cutter with parameters.position at the first pitch-circle position",
+            "polar_pattern(inputs=[body], pattern_of=cutter_id, count, angle=360, axis=[0,0,1]) for a full axial bolt circle",
         ],
         "checks": ["hole count", "hole diameter", "pitch radius", "single solid"],
     },

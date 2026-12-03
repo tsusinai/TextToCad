@@ -9,7 +9,35 @@ leaving kernel-specific checks to :mod:`ir_executor`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
+
+
+POLAR_INSTANCE_LIMIT = 126
+
+
+def translation_vector(values: dict[str, Any]) -> Any:
+    vector = values.get("vector")
+    if vector is None:
+        vector = values.get("position") or values.get("offset") or values.get("translation")
+    return vector if vector is not None else [values.get(axis, 0.0) for axis in ("x", "y", "z")]
+
+
+def polar_instance_diameters(values: dict[str, Any]) -> dict[str, float]:
+    """Validate an optional map of zero-based polar instance indices to Ø in mm."""
+    diameters = values.get("instance_diameters", {})
+    if not isinstance(diameters, dict):
+        raise ValueError("polar_pattern.instance_diameters must be an object")
+    if not diameters:
+        return diameters
+    count = values.get("count", 2)
+    if type(count) not in (int, float) or not 2 <= count <= POLAR_INSTANCE_LIMIT or int(count) != count:
+        raise ValueError(f"instance diameters require a literal polar count from 2 to {POLAR_INSTANCE_LIMIT}")
+    indices = {str(index) for index in range(int(count))}
+    for index, diameter in diameters.items():
+        if index not in indices or type(diameter) not in (int, float) or not math.isfinite(diameter) or diameter <= 0:
+            raise ValueError("instance diameters require existing zero-based indices and finite positive diameters")
+    return diameters
 
 
 @dataclass(frozen=True)

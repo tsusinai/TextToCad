@@ -8,10 +8,11 @@ export interface ThroughHole {
   ir: RecordValue;
   cutId: string;
   cutterId: string;
-  cutterIndex: number;
+  nodeIndex: number;
   mouth: [number, number, number];
   sizeField: 'radius' | 'diameter';
   parameterName?: string;
+  pattern?: { id: string; index: number; count: number };
   fieldPath: string;
   diameter: number;
   metrics: BoreMetrics;
@@ -38,6 +39,12 @@ function boreMetrics(value: unknown): BoreMetrics | null {
   return { bbox: { x: bbox.x, y: bbox.y, z: bbox.z }, volume: metrics.volume_mm3 };
 }
 
+function namedSize(raw: unknown, ir: RecordValue): unknown {
+  const named = record(ir.parameters);
+  return typeof raw === 'string' && named && Object.hasOwn(named, raw.trim())
+    ? record(named[raw.trim()])?.value : raw;
+}
+
 function resolveRegion(result: ModelResult, value: unknown): ThroughHole | null {
   const ir = result.design_ir;
   const region = record(value);
@@ -49,22 +56,49 @@ function resolveRegion(result: ModelResult, value: unknown): ThroughHole | null 
     || !Array.isArray(mouth) || mouth.length !== 3 || !mouth.every(Number.isFinite)) return null;
   const nodes = ir.nodes.map(record);
   const cut = nodes.find((node) => node?.id === cutId);
-  const cutterIndex = nodes.findIndex((node) => node?.id === cutterId);
-  const cutter = nodes[cutterIndex];
+  const patternId = region.pattern_id;
+  const nodeIndex = nodes.findIndex((node) => node?.id === (patternId ?? cutterId));
+  const cutter = nodes[nodeIndex];
   const params = record(cutter?.parameters);
-  if (cut?.operation !== 'cut' || !Array.isArray(cut.inputs) || !cut.inputs.slice(1).includes(cutterId)
-    || cutter?.operation !== 'cylinder' || !params || sizeField !== (params.radius == null ? 'diameter' : 'radius')) return null;
-  const named = record(ir.parameters) ?? {};
-  const raw = params[sizeField];
-  const parameterName = typeof raw === 'string' ? raw.trim() : undefined;
-  const size = parameterName && Object.hasOwn(named, parameterName) ? record(named[parameterName])?.value : raw;
-  const fieldPath = parameterName ? `parameters.${parameterName}.value` : `nodes[${cutterIndex}].parameters.${sizeField}`;
-  if (!positive(size) || (sizeField === 'radius' ? size * 2 : size) !== diameter || region.field_path !== fieldPath) return null;
   const outputs = result.analysis?.output_metrics;
   const output = Array.isArray(outputs) ? outputs.map(record).find((entry) => entry?.node === cutId) : undefined;
   const metrics = boreMetrics(output?.metrics);
-  if (!metrics) return null;
-  return { modelId: result.model_id, ir, cutId, cutterId, cutterIndex, mouth: [mouth[0], mouth[1], mouth[2]], sizeField, parameterName, fieldPath, diameter, metrics };
+  if (!params || !metrics) return null;
+  const base = { modelId: result.model_id, ir, cutId, cutterId, nodeIndex, diameter, metrics,
+    mouth: [mouth[0], mouth[1], mouth[2]] as [number, number, number] };
+
+  if (typeof patternId === 'string') {
+    const index = region.instance_index;
+    const count = params.count ?? 2;
+    const patternInputs = cutter?.inputs;
+    if (cutter?.operation !== 'polar_pattern' || !Array.isArray(patternInputs) || patternInputs.length !== 1
+      || typeof index !== 'number' || !Number.isInteger(index) || typeof count !== 'number' || !Number.isInteger(count)
+      || count < 2 || index < 0 || index >= count || cutterId !== `instance_${index + 1}` || sizeField !== 'diameter') return null;
+    if (patternId === cutId ? typeof params.pattern_of !== 'string'
+      : cut?.operation !== 'cut' || !Array.isArray(cut.inputs) || cut.inputs.length !== 2
+        || cut.inputs[1] !== patternId || params.pattern_of != null) return null;
+    const source = nodes.find((node) => node?.id === (params.pattern_of ?? patternInputs[0]));
+    const seedId = source?.operation === 'translate' && Array.isArray(source.inputs) ? source.inputs[0] : undefined;
+    const seed = seedId === undefined ? source : nodes.find((node) => node?.id === seedId);
+    const seedParams = record(seed?.parameters);
+    if (seed?.operation !== 'cylinder' || !seedParams) return null;
+    const nominal = namedSize(seedParams.radius ?? seedParams.diameter, ir);
+    const overrides = record(params.instance_diameters);
+    const expected = overrides && Object.hasOwn(overrides, index) ? overrides[index]
+      : positive(nominal) ? nominal * (seedParams.radius == null ? 1 : 2) : undefined;
+    const fieldPath = `nodes[${nodeIndex}].parameters.instance_diameters[${index}]`;
+    if (expected !== diameter || region.field_path !== fieldPath) return null;
+    return { ...base, sizeField, fieldPath, pattern: { id: patternId, index, count } };
+  }
+
+  if (cut?.operation !== 'cut' || !Array.isArray(cut.inputs) || !cut.inputs.slice(1).includes(cutterId)
+    || cutter?.operation !== 'cylinder' || sizeField !== (params.radius == null ? 'diameter' : 'radius')) return null;
+  const raw = params[sizeField];
+  const parameterName = typeof raw === 'string' ? raw.trim() : undefined;
+  const size = namedSize(raw, ir);
+  const fieldPath = parameterName ? `parameters.${parameterName}.value` : `nodes[${nodeIndex}].parameters.${sizeField}`;
+  if (!positive(size) || (sizeField === 'radius' ? size * 2 : size) !== diameter || region.field_path !== fieldPath) return null;
+  return { ...base, sizeField, parameterName, fieldPath };
 }
 
 export function findThroughHoles(result: ModelResult): { holes: ThroughHole[]; reason?: string } {
@@ -72,10 +106,13 @@ export function findThroughHoles(result: ModelResult): { holes: ThroughHole[]; r
   if (!result.artifacts?.glb || !inspection) return { holes: [] };
   if (typeof inspection.reason === 'string') return { holes: [], reason: inspection.reason };
   const nodes = result.design_ir?.nodes;
-  if (Array.isArray(inspection.targets) && inspection.targets.length > 0 && Array.isArray(nodes)
-    && inspection.targets.length === nodes.length - 2) {
+  if (Array.isArray(inspection.targets) && inspection.targets.length > 0 && Array.isArray(nodes)) {
     const holes = inspection.targets.map((target) => resolveRegion(result, target));
-    if (holes.every((hole) => hole !== null) && new Set(holes.map((hole) => hole.cutterId)).size === holes.length) return { holes };
+    if (holes.every((hole) => hole !== null) && new Set(holes.map((hole) => hole.cutterId)).size === holes.length) {
+      const pattern = holes[0].pattern;
+      const count = pattern?.count ?? nodes.length - 2;
+      if (holes.length === count && holes.every((hole) => hole.pattern?.id === pattern?.id)) return { holes };
+    }
   }
   return { holes: [], reason: '无法确认当前版本的孔口与切削节点，请改选。' };
 }
@@ -84,12 +121,15 @@ export function patchThroughHole(hole: ThroughHole, diameter: number) {
   if (!positive(diameter) || diameter === hole.diameter) throw new Error('请输入与当前值不同的正数直径。');
   const ir = structuredClone(hole.ir);
   const size = hole.sizeField === 'radius' ? diameter / 2 : diameter;
-  if (hole.parameterName) {
+  if (hole.pattern) {
+    const { parameters } = (ir.nodes as Array<{ parameters: RecordValue }>)[hole.nodeIndex];
+    parameters.instance_diameters = { ...record(parameters.instance_diameters), [hole.pattern.index]: size };
+  } else if (hole.parameterName) {
     const parameters = ir.parameters as Record<string, { value: number }>;
     parameters[hole.parameterName].value = size;
   } else {
     const nodes = ir.nodes as Array<{ parameters: RecordValue }>;
-    nodes[hole.cutterIndex].parameters[hole.sizeField] = size;
+    nodes[hole.nodeIndex].parameters[hole.sizeField] = size;
   }
   return ir;
 }

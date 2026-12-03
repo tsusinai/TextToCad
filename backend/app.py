@@ -30,7 +30,7 @@ try:
     from .ir_executor import IRExecutionError, execute_ir, shape_metrics
     from .ir_constraints import solve_constraints
     from .ir_repair import apply_patches, suggest_repairs
-    from .ir_registry import operation_contracts
+    from .ir_registry import POLAR_INSTANCE_LIMIT, operation_contracts
     from .ir_schema import IR_ID_PATTERN
     from .feature_catalog import retrieve_feature_recipes
     from .feature_metrics import brep_bounds
@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - direct backend module execution
     from ir_executor import IRExecutionError, execute_ir, shape_metrics
     from ir_constraints import solve_constraints
     from ir_repair import apply_patches, suggest_repairs
-    from ir_registry import operation_contracts
+    from ir_registry import POLAR_INSTANCE_LIMIT, operation_contracts
     from ir_schema import IR_ID_PATTERN
     from feature_catalog import retrieve_feature_recipes
     from feature_metrics import brep_bounds
@@ -1023,6 +1023,9 @@ def _llm_ir_json(prompt: str, process: str, units: str) -> dict[str, Any]:
         "- For T-pipe fittings and cross pipe manifolds (三通管/四通管/三通管道接头/管接头): model the main pipe outer cylinder (length L, outer radius R_out). For the perpendicular branch pipe, mount the branch cylinder onto the side face of the main pipe (e.g. \"mount\": {\"target\": \"main_pipe\", \"face\": \">Y\", \"orientation\": \"forward\"} or face \">X\") so it intersects perpendicularly, NEVER coaxially stacked on \">Z\"! For hollow pipe flow channels: drill the main pipe inner bore through the main pipe along its axis, and drill the branch pipe inner bore through the branch into the main pipe bore using operation: 'cut' so the fluid passage is completely open and continuous! "
         "- For vertical bearing housings and pillow blocks (立式轴承座/轴承支架/轴瓦/轴承座): model the bottom mounting baseplate (box, width along X, depth along Y, height T). For the central bearing sleeve: mount an upright cylinder or block on base face '>Z' (centered in XY). For the bearing bore: drill a horizontal through-hole along Y through the center of the sleeve (cylinder rotated 90° around X, or cutter with mount on face '>Y' with orientation: 'forward') and subtract with 'cut'. For mounting ears/holes: cut vertical mounting through-holes along Z on the left (-X) and right (+X) base flanges! "
         "- When cutting holes, pockets, or slots, translate the tool to the intended location and subtract using operation: 'cut'. "
+        "Use translate parameters.vector=[dx,dy,dz]. For a full circle of equally spaced Z-axis through-holes, "
+        "use one XY cylinder cutter with parameters.position=[x,y,z] at the first hole. "
+        "Use polar_pattern with inputs=[uncut_body_id], parameters.pattern_of=cutter_id, count, axis=[0,0,1], and angle=360. "
         "Retrieved feature recipes are optional graph skeletons, not permission to add unrequested features. "
         f"For this prompt, the most relevant recipes are: {json.dumps(retrieved_recipes, ensure_ascii=False)}. "
         f"Selected process: {process}. Requested input units: {units}. "
@@ -1651,6 +1654,46 @@ def _text_has_token(text: str, tokens) -> bool:
     return any(_token_matches(text, token) for token in tokens)
 
 
+_MM_VALUE = r"(\d+(?:\.\d+)?)\s*mm"
+_EXPLICIT_AXIAL_FLANGE = re.compile(
+    rf"(?:请\s*)?(?:(?:生成|创建)\s*)?(?:一个\s*)?(?:外)?直径\s*{_MM_VALUE}\s*[,，、]\s*"
+    rf"厚(?:度)?\s*{_MM_VALUE}\s*的?\s*圆形?法兰\s*[,，、]\s*"
+    rf"在\s*直径\s*{_MM_VALUE}\s*的?\s*分度圆上\s*均布\s*(\d{{1,3}})\s*个\s*"
+    rf"(?:ø|φ|⌀|直径)\s*{_MM_VALUE}\s*的?\s*z\s*(?:向|轴)\s*圆?通孔\s*[,，、]\s*"
+    r"其中一个孔心在\s*\+\s*x\s*方向\s*[。.]?"
+)
+
+
+def _deterministic_axial_flange(prompt: str, process: str, text: str) -> dict[str, Any]:
+    match = _EXPLICIT_AXIAL_FLANGE.fullmatch(text)
+    if match is None:
+        raise RuntimeError("本地圆法兰规划需要外径、厚度、分度圆直径、孔数和孔径，均用 mm 明确给出，并指定 Z 向通孔和 +X 起始孔。")
+    diameter, height, pitch_diameter, count, bore = match.groups()
+    diameter, height, pitch_diameter, bore = map(float, (diameter, height, pitch_diameter, bore))
+    count = int(count)
+    if (not all(math.isfinite(value) and value > 0 for value in (diameter, height, pitch_diameter, bore))
+        or not 2 <= count <= POLAR_INSTANCE_LIMIT or pitch_diameter + bore >= diameter - 1e-5
+        or pitch_diameter * math.sin(math.pi / count) <= bore + 1e-5):
+        raise IRValidationError([{"code": "flange_hole_clearance", "path": "prompt",
+                                  "message": "法兰尺寸或孔数无效，或孔口与另一孔或外缘相交或相切。"}])
+    return {
+        "schema_version": "0.2", "units": "mm", "process": process,
+        "document": {"id": "axial-flange", "intent": prompt[:400], "units": "mm", "language": "zh-CN"},
+        "datums": [{"id": "xy", "type": "plane"}],
+        "nodes": [
+            {"id": "flange_blank", "kind": "primitive", "operation": "cylinder", "frame": "xy",
+             "parameters": {"diameter": diameter, "height": height}},
+            {"id": "hole_seed", "kind": "primitive", "operation": "cylinder", "frame": "xy",
+             "parameters": {"diameter": bore, "height": height + 4, "position": [pitch_diameter / 2, 0, -2]}},
+            {"id": "hole_pattern", "kind": "feature", "operation": "polar_pattern", "inputs": ["flange_blank"],
+             "parameters": {"pattern_of": "hole_seed", "count": count, "axis": [0, 0, 1], "angle": 360}},
+        ],
+        "outputs": [{"id": "main", "node": "hole_pattern", "format": ["step", "stl", "glb"]}],
+        "provenance": {"planner": "deterministic_primitive", "assumptions": ["Explicit millimetre dimensions define a full Z-axis bolt circle."]},
+        "builder": "CadQuery/OCCT",
+    }
+
+
 def _deterministic_ir_plan(
     prompt: str,
     process: str,
@@ -1659,11 +1702,12 @@ def _deterministic_ir_plan(
 ) -> dict[str, Any]:
     """Build a conservative primitive IR when no LLM provider is configured.
 
-    This is deliberately shape-agnostic: it only handles explicit primitive
-    vocabulary and never maps an unknown object to a named model family.
-    Free-form descriptions still require an LLM planner.
+    Handles explicit primitives and a fully specified axial flange. Free-form
+    descriptions still require an LLM planner.
     """
     text = " ".join(str(prompt).strip().lower().split())
+    if "法兰" in text and "分度圆" in text:
+        return _deterministic_axial_flange(prompt, process, text)
     primitive_tokens = (
         "cube", "block", "box", "方块", "正方体", "立方体",
         "sphere", "ball", "球", "cylinder", "圆柱", "圆柱体",
@@ -3174,7 +3218,8 @@ def _through_hole_revision(
             raise ValueError("the cutter is not a verified region of the parent version")
         owner, edited = expected, normalized
         for part in target.value_path[:-1]:
-            owner, edited = owner[part], edited[part]
+            owner = owner.setdefault(part, {}) if target.pattern_id is not None and part == "instance_diameters" else owner[part]
+            edited = edited[part]
         key = target.value_path[-1]
         replacement = edited[key]
         if type(replacement) not in (int, float) or not math.isfinite(replacement) or replacement <= 0:

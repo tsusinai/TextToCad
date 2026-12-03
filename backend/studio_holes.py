@@ -8,6 +8,11 @@ import math
 import re
 from typing import Any
 
+try:
+    from .ir_registry import POLAR_INSTANCE_LIMIT, polar_instance_diameters, translation_vector
+except ImportError:  # pragma: no cover - direct backend module execution
+    from ir_registry import POLAR_INSTANCE_LIMIT, polar_instance_diameters, translation_vector
+
 
 @dataclass(frozen=True)
 class HoleTarget:
@@ -19,11 +24,14 @@ class HoleTarget:
     diameter_mm: float
     measured_diameter_mm: float
     mouth_mm: tuple[float, float, float]
+    pattern_id: str | None = None
+    instance_index: int | None = None
 
     def region(self) -> dict[str, Any]:
         return {
             "cut_id": self.cut_id, "cutter_id": self.cutter_id, "field_path": self.field_path,
             "size_field": self.size_field, "diameter_mm": self.diameter_mm, "mouth_mm": self.mouth_mm,
+            **({"pattern_id": self.pattern_id, "instance_index": self.instance_index} if self.pattern_id is not None else {}),
         }
 
 
@@ -94,6 +102,101 @@ def _transformed(node: dict[str, Any]) -> bool:
     return any(node.get(key) or params.get(key) for key in ("mount", "rotation", "orientation"))
 
 
+def _plain_z_cylinder(node: dict[str, Any]) -> bool:
+    return (node.get("operation") == "cylinder" and node.get("kind") == "primitive" and not node.get("inputs")
+            and str(node.get("frame") or "xy").lower() == "xy" and not _transformed(node))
+
+
+def _cylinder_position(values: dict[str, Any]) -> tuple[float, float, float]:
+    position = values.get("position") or values.get("origin") or values.get("center") or [0, 0, 0]
+    if not isinstance(position, list) or len(position) != 3 or not all(_number(value) for value in position):
+        raise ValueError("请选择具有明确 XYZ 位置的 Z 轴圆通孔。")
+    return tuple(position)
+
+
+def _match_wall(walls: list[Any], matched: set[int], center: tuple[float, float], diameter: float, zmin: float, zmax: float) -> float:
+    matches = [index for index, face in enumerate(walls) if _matches_wall(face, center, diameter, zmin, zmax)]
+    if len(matches) != 1 or matches[0] in matched:
+        raise ValueError("无法唯一确认孔口对应的切削特征，请改选。")
+    index = matches[0]
+    matched.add(index)
+    return walls[index]["diameter_mm"]
+
+
+def _polar_holes(
+    cut_id: str, pattern_id: str, by_id: dict[str, tuple[int, dict[str, Any]]], named: dict[str, Any],
+    walls: list[Any], zmin: float, zmax: float,
+) -> list[HoleTarget]:
+    unsupported = "阵列编辑需要单次切削、完整 Z 轴圆阵列和可确认的圆柱刀具。"
+    cut = by_id[cut_id][1]
+    pattern_index, pattern = by_id[pattern_id]
+    values = _record(pattern.get("parameters"))
+    pattern_inputs = pattern.get("inputs")
+    if _transformed(cut) or _transformed(pattern) or not isinstance(pattern_inputs, list) or len(pattern_inputs) != 1:
+        raise ValueError(unsupported)
+    if cut_id == pattern_id:
+        body_id, cutter_id = pattern_inputs[0], values.get("pattern_of")
+    else:
+        body_id, cutter_id = cut["inputs"][0], pattern_inputs[0]
+        if values.get("pattern_of") is not None:
+            raise ValueError(unsupported)
+    if any(not isinstance(item, str) or item not in by_id for item in (body_id, cutter_id)):
+        raise ValueError(unsupported)
+    body, cutter = by_id[body_id][1], by_id[cutter_id][1]
+    if body.get("kind") != "primitive" or body.get("inputs"):
+        raise ValueError(unsupported)
+
+    dependencies = {cut_id, pattern_id, body_id, cutter_id}
+    offset = [0, 0, 0]
+    if cutter.get("operation") == "translate":
+        inputs = cutter.get("inputs")
+        if (_transformed(cutter) or not isinstance(inputs, list) or len(inputs) != 1
+            or not isinstance(inputs[0], str) or inputs[0] not in by_id or inputs[0] in dependencies):
+            raise ValueError(unsupported)
+        offset = translation_vector(_record(cutter.get("parameters")))
+        if not isinstance(offset, list) or len(offset) != 3 or not all(_number(value) for value in offset):
+            raise ValueError(unsupported)
+        dependencies.add(inputs[0])
+        cutter = by_id[inputs[0]][1]
+    if not _plain_z_cylinder(cutter) or dependencies != set(by_id):
+        raise ValueError(unsupported)
+    count = values.get("count", 2)
+    angle = values.get("angle", 360)
+    axis = values.get("axis", [0, 0, 1])
+    if (not _number(count) or not 2 <= count <= POLAR_INSTANCE_LIMIT or int(count) != count
+        or not _number(angle) or angle != 360 or axis not in ([0, 0, 1], [0, 0, -1], "z", "+z", "-z")):
+        raise ValueError(unsupported)
+    if len(walls) != int(count):
+        raise ValueError("无法将阵列实例与完整孔壁一一对应，请改选模型。")
+    direction = -1 if axis in ([0, 0, -1], "-z") else 1
+    sizes = polar_instance_diameters(values)
+    params = _record(cutter.get("parameters"))
+    size = params.get("radius")
+    unit_factor = 2
+    if size is None:
+        size, unit_factor = params.get("diameter"), 1
+    if isinstance(size, str):
+        size = _record(named.get(size.strip())).get("value")
+    if not _number(size) or size <= 0:
+        raise ValueError(unsupported)
+    start_x, start_y, _ = _cylinder_position(params)
+    start_x, start_y = start_x + offset[0], start_y + offset[1]
+    targets = []
+    matched: set[int] = set()
+    for index in range(int(count)):
+        theta = direction * math.tau * index / count
+        cosine, sine = math.cos(theta), math.sin(theta)
+        center = (start_x * cosine - start_y * sine, start_x * sine + start_y * cosine)
+        diameter = sizes.get(str(index), size * unit_factor)
+        measured = _match_wall(walls, matched, center, diameter, zmin, zmax)
+        targets.append(HoleTarget(
+            cut_id, f"instance_{index + 1}", f"nodes[{pattern_index}].parameters.instance_diameters[{index}]",
+            ("nodes", pattern_index, "parameters", "instance_diameters", str(index)),
+            "diameter", diameter, measured, (*center, zmax), pattern_id, index,
+        ))
+    return targets
+
+
 def validate_hole_clearance(targets: list[HoleTarget], diameter_overrides: dict[str, float] | None = None) -> None:
     """Check pairwise clearance using the verified opening centers."""
     diameters = diameter_overrides or {}
@@ -118,12 +221,8 @@ def inspect_holes(ir: dict[str, Any], metrics: dict[str, Any]) -> list[HoleTarge
              if isinstance(_record(node).get("id"), str)}
     cut = _record(by_id.get(cut_id, (0, None))[1]) if isinstance(cut_id, str) else {}
     inputs = cut.get("inputs")
-    if (cut.get("operation") != "cut" or _transformed(cut) or not isinstance(inputs, list)
-        or len(inputs) != len(nodes) - 1 or any(not isinstance(item, str) for item in inputs)
-        or len(by_id) != len(nodes) or set([cut_id, *inputs]) != set(by_id)):
-        raise ValueError(unsupported)
-    body = by_id[inputs[0]][1]
-    if body.get("kind") != "primitive" or body.get("inputs"):
+    if (cut.get("operation") not in ("cut", "polar_pattern") or _transformed(cut) or not isinstance(inputs, list)
+        or not inputs or any(not isinstance(item, str) or item not in by_id for item in inputs) or len(by_id) != len(nodes)):
         raise ValueError(unsupported)
 
     features = _record(metrics.get("feature_metrics"))
@@ -133,21 +232,31 @@ def inspect_holes(ir: dict[str, Any], metrics: dict[str, Any]) -> list[HoleTarge
     if (metrics.get("valid_brep") is not True or metrics.get("solid_count") != 1
         or features.get("occt_available") is not True or features.get("error")
         or not _number(zmin) or not _number(zmax) or zmax <= zmin
-        or not isinstance(walls, list) or len(walls) != len(inputs) - 1):
+        or not isinstance(walls, list)):
         raise ValueError("无法将切削节点与完整孔壁一一对应，请改选模型。")
 
     named = _record(ir.get("parameters"))
+    pattern_id = cut_id if cut.get("operation") == "polar_pattern" else None
+    if len(inputs) == 2 and by_id[inputs[1]][1].get("operation") == "polar_pattern":
+        pattern_id = inputs[1]
+    if pattern_id is not None:
+        targets = _polar_holes(cut_id, pattern_id, by_id, named, walls, zmin, zmax)
+        validate_hole_clearance(targets)
+        return targets
+
+    body = by_id[inputs[0]][1]
+    if len(inputs) != len(nodes) - 1 or set([cut_id, *inputs]) != set(by_id) or body.get("kind") != "primitive" or body.get("inputs"):
+        raise ValueError(unsupported)
+    if len(walls) != len(inputs) - 1:
+        raise ValueError("无法将切削节点与完整孔壁一一对应，请改选模型。")
     targets = []
     matched_walls = set()
     for cutter_id in inputs[1:]:
         index, cutter = by_id[cutter_id]
         params = _record(cutter.get("parameters"))
-        if (cutter.get("operation") != "cylinder" or cutter.get("kind") != "primitive" or cutter.get("inputs")
-            or str(cutter.get("frame") or "xy").lower() != "xy" or _transformed(cutter)):
+        if not _plain_z_cylinder(cutter):
             raise ValueError(unsupported)
-        position = params.get("position") or params.get("origin") or params.get("center") or [0, 0, 0]
-        if not isinstance(position, list) or len(position) != 3 or not all(_number(value) for value in position):
-            raise ValueError(unsupported)
+        position = _cylinder_position(params)
         center = (position[0], position[1])
         size_field = "radius" if params.get("radius") is not None else "diameter"
         size = params.get(size_field)
@@ -172,12 +281,9 @@ def inspect_holes(ir: dict[str, Any], metrics: dict[str, Any]) -> list[HoleTarge
         if not _number(size) or size <= 0:
             raise ValueError("请选择具有有限正孔径的圆通孔。")
         diameter = size * 2 if size_field == "radius" else size
-        matches = [i for i, face in enumerate(walls) if _matches_wall(face, center, diameter, zmin, zmax)]
-        if len(matches) != 1 or matches[0] in matched_walls:
-            raise ValueError("无法唯一确认孔口对应的切削节点，请改选。")
-        matched_walls.add(matches[0])
+        measured = _match_wall(walls, matched_walls, center, diameter, zmin, zmax)
         targets.append(HoleTarget(cut_id, cutter_id, field_path, value_path, size_field, diameter,
-                                  walls[matches[0]]["diameter_mm"], (*center, zmax)))
+                                  measured, (*center, zmax)))
     validate_hole_clearance(targets)
     return targets
 

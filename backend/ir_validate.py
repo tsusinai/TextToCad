@@ -14,10 +14,10 @@ from pydantic import ValidationError
 
 try:
     from .ir_schema import CADIRDocument, IR_ID_PATTERN
-    from .ir_registry import ALLOWED_OPERATIONS, validate_operation_node
+    from .ir_registry import ALLOWED_OPERATIONS, polar_instance_diameters, validate_operation_node
 except ImportError:  # pragma: no cover - direct backend module execution
     from ir_schema import CADIRDocument, IR_ID_PATTERN
-    from ir_registry import ALLOWED_OPERATIONS, validate_operation_node
+    from ir_registry import ALLOWED_OPERATIONS, polar_instance_diameters, validate_operation_node
 
 
 class IRValidationError(ValueError):
@@ -66,6 +66,14 @@ def _validate_geometry_parameters(
     """Validate cheap, operation-specific geometry contracts before the kernel."""
     operation = str(node.operation)
     values = node.parameters or {}
+
+    if "instance_diameters" in values:
+        try:
+            if operation != "polar_pattern":
+                raise ValueError("instance_diameters is only supported on polar_pattern")
+            polar_instance_diameters(values)
+        except (OverflowError, ValueError) as exc:
+            issues.append(_issue("instance_diameters", str(exc), f"{path}.parameters.instance_diameters"))
 
     def positive_number(value: Any, value_path: str) -> None:
         if isinstance(value, bool):

@@ -1,12 +1,15 @@
-"""Playwright regression against Vite and a live backend with the deterministic planner.
+"""Playwright regression against Vite and a live geometry backend.
 
 Run with pytest and playwright installed. Set TEXTTOCAD_STUDIO_URL to the Studio
 URL including its ?backend= URL. TEXTTOCAD_CHROMIUM can select a local Chromium.
 Set TEXTTOCAD_STUDIO_ARTIFACT_ROOT to the test backend's temporary artifact
 directory to run the browser tests with the generated multi-hole fixtures.
+Set TEXTTOCAD_EXPECT_LLM=1 when running only test_generate_and_resize_polar_flange
+with an authorized, configured planning provider. The default suite runs offline.
 """
 
 from copy import deepcopy
+import math
 import os
 from pathlib import Path
 import re
@@ -429,3 +432,95 @@ def test_three_hole_project_edits_reopens_and_restores_without_reusing_selection
         for opening in (left, right, outer):
             expect(opening).to_have_attribute("aria-pressed", "false")
         expect(diameter).to_have_count(0)
+
+
+def test_generate_and_resize_polar_flange():
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as driver, driver.chromium.launch(
+        executable_path=os.getenv("TEXTTOCAD_CHROMIUM") or shutil.which("chromium"),
+        args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+              "--disable-gpu-compositing"],
+    ) as browser:
+        page = studio_page(browser)
+        expect = playwright.expect
+        expect.set_options(timeout=45000)
+        page.goto(studio_url, wait_until="domcontentloaded")
+        page.locator("textarea").fill(
+            "生成一个直径 70 mm、厚 10 mm 的圆法兰，在直径 48 mm 的分度圆上均布 4 个 Ø8 mm 的 Z 向圆通孔，"
+            "其中一个孔心在 +X 方向。"
+        )
+        with page.expect_response(lambda response: response.url.endswith("/v1/jobs") and response.request.method == "POST") as queued:
+            page.get_by_role("button", name="生成三维模型").press("Enter")
+
+        panel = page.get_by_role("region", name="轴向通孔")
+        select = panel.get_by_label("切削节点")
+        expect(select).to_be_enabled()
+        expect(select.get_by_role("option")).to_have_count(5)
+        job_response = page.request.get(f"{queued.value.url}/{queued.value.json()['job_id']}")
+        original = job_response.json()["result"]
+        original_id = original["model_id"]
+        assert original["llm_used"] is (os.getenv("TEXTTOCAD_EXPECT_LLM") == "1")
+        base_ir = original["design_ir"]
+        pattern = next(node for node in base_ir["nodes"] if node["operation"] == "polar_pattern")
+        assert "instance_diameters" not in pattern["parameters"]
+        targets = original["analysis"]["studio_holes"]["targets"]
+        chosen = next(target for target in targets if target["mouth_mm"] == [24, 0, 10])
+
+        page.get_by_role("button", name="TOP", exact=True).press("Enter")
+        marker = page.get_by_role("button", name=f"孔口 {chosen['cutter_id']} · Ø8 mm", exact=True)
+        expect(marker).to_have_attribute("data-ambiguous", "false")
+        marker.click(force=True)
+        expect(marker).to_have_attribute("aria-pressed", "true")
+        expect(panel.get_by_text("只改此孔", exact=False)).to_be_visible()
+        diameter = panel.get_by_label("新直径（mm）")
+        apply = panel.get_by_role("button", name="编译并应用")
+        directory = os.getenv("TEXTTOCAD_STUDIO_ARTIFACT_ROOT")
+        original_files = set(Path(directory).iterdir()) if directory else None
+
+        diameter.fill("64")
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as rejected:
+            apply.press("Enter")
+        assert rejected.value.status == 422
+        expect(panel.get_by_role("alert")).to_contain_text("相交或相切")
+        assert parse_qs(urlsplit(page.url).query)["project"] == [original_id]
+        if directory:
+            assert set(Path(directory).iterdir()) == original_files
+
+        diameter.fill("10")
+        expect(panel.get_by_text("Ø8 mm → Ø10 mm")).to_be_visible()
+        with page.expect_response(lambda response: response.url.endswith("/v1/ir/compile")) as compiled:
+            apply.press("Enter")
+        assert compiled.value.ok, compiled.value.text()
+        revision = compiled.value.json()
+        assert revision["studio_revision"]["parent_id"] == original_id
+        assert revision["studio_revision"]["cutter_id"] == chosen["cutter_id"]
+        expected_ir = deepcopy(base_ir)
+        edited_pattern = next(node for node in expected_ir["nodes"] if node["id"] == pattern["id"])
+        edited_pattern["parameters"]["instance_diameters"] = {str(chosen["instance_index"]): 10}
+        assert revision["design_ir"] == expected_ir
+
+        before = original["analysis"]["output_metrics"][0]["metrics"]
+        after = revision["metrics"]
+        assert before["bbox_mm"] == after["bbox_mm"] == {"x": 70, "y": 70, "z": 10}
+        assert before["solid_count"] == after["solid_count"] == 1
+        assert before["volume_mm3"] == pytest.approx(36473.890708, abs=1e-6)
+        assert before["volume_mm3"] - after["volume_mm3"] == pytest.approx(90 * math.pi, abs=1e-6)
+        assert {
+            tuple(round(value, 5) for value in face["axis_location"][:2]): face["diameter_mm"]
+            for face in after["feature_metrics"]["hole_faces"]
+        } == {(24, 0): 10, (0, 24): 8, (-24, 0): 8, (0, -24): 8}
+
+        edited_marker = page.get_by_role("button", name=f"孔口 {chosen['cutter_id']} · Ø10 mm", exact=True)
+        expect(edited_marker).to_be_visible()
+        expect(select).to_have_value("")
+        page.reload(wait_until="domcontentloaded")
+        expect(edited_marker).to_be_visible()
+        expect(select).to_have_value("")
+        expect(diameter).to_have_count(0)
+        panel.get_by_role("button", name="恢复上一版").press("Enter")
+        expect(marker).to_be_visible()
+        expect(marker).to_have_attribute("aria-pressed", "false")
+        assert parse_qs(urlsplit(page.url).query)["version"] == [original_id]
+        page.reload(wait_until="domcontentloaded")
+        expect(marker).to_be_visible()
+        expect(select).to_have_value("")

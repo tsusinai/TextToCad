@@ -278,6 +278,14 @@ LLM patch 只允许这些操作：`set_parameter`、`replace_node_parameter`、`
 在视口点选与孔口对齐的标记，或用「切削节点」列表选择。当前标记高亮，编辑器显示版本、切削节点、字段路径和孔径变化。标记重叠时请旋转视角或用列表改选。应用、切换或重开版本后，Studio 会重新读取孔口证据并清除上一次选区。
 
 当前范围为单个原语实体经一次末端布尔切削形成的独立 Z 轴直圆通孔，孔数受现有 IR 节点总数限制。孔径可来自独立的命名尺寸或切削圆柱的字面值。OCCT 圆柱轴线、孔壁上下界和面积与 IR 切削节点一一对应，标记投影使用同一 CAD 坐标系。编译前核对单字段差异及孔间间隙，孔口相交或相切时拒绝修订。保存前，服务复核全部孔的身份、位置和孔径，以及外形包围盒和体积差。重开仍使用已保存的原版与修订版 manifest。[Zoo 选区感知](https://zoo.dev/docs/zoo-design-studio/zookeeper#selection-awareness) · [Zoo 特征树](https://zoo.dev/docs/zoo-design-studio/features/workspace/feature-tree)
+
+Studio 也支持单个实体上的完整 Z 轴圆形通孔阵列。选中孔口时可看到阵列节点和实例序号。`polar_pattern.parameters.instance_diameters` 可按零起始索引记录该实例的毫米直径，例如 `{"0": 10}`。实例仍使用阵列的原位置与刀具高度，其余实例继续引用共享刀具。现支持直接使用 `pattern_of` 切削，或由末端 `cut` 减去阵列刀具。原语上的 XYZ 位置可由一次明确的 `translate` 提供。测量无法确认完整孔壁时不提供实例编辑。
+
+未配置模型时，可在普通输入使用「生成一个直径 70 mm、厚 10 mm 的圆法兰，在直径 48 mm 的分度圆上均布 4 个 Ø8 mm 的 Z 向圆通孔，其中一个孔心在 +X 方向。」本地规则需要明确的毫米尺寸、全周均布和 +X 起始孔。生成后可在 `TOP` 视图选第一孔，输入 Ø10 并应用，再刷新或恢复上一版。原版体积为 `11610π mm³`，改径后减少 `90π mm³`。
+
+- Blender 的非破坏 Modifier 和 Realize Instances 的 Selection 启发了按实例保存直径覆盖。 [Blender Modifier](https://docs.blender.org/manual/en/3.1/modeling/modifiers/introduction.html) · [Realize Instances](https://docs.blender.org/manual/en/5.0/modeling/geometry_nodes/instances/realize_instances.html)
+- CAD Sketcher 保留可编辑的约束来源，Sverchok 通过节点传递建模参数。本实现同样保留可读的来源特征，并用 OCCT 的 B-Rep 复核执行结果。 [CAD Sketcher](https://github.com/hlorus/CAD_Sketcher) · [Sverchok](https://github.com/nortikin/sverchok)
+
 - `GET /v1/models/{id}/ir` 返回生成结果中的最终 IR；完整修复与执行信息通过 manifest 获取。
 
 `auto` 策略先尝试 IR；IR 校验、约束修复或执行失败时，可以回退到 legacy 路径。响应的 `provenance` 同时写入 `requested_strategy=auto`、`effective_strategy=legacy`、稳定字段 `fallback_reason`（以及兼容字段 `ir_fallback_reason`），不能把回退结果伪装成 IR 成功。

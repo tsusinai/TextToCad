@@ -21,8 +21,10 @@ _MAX_SHAPE_CACHE_SIZE = 128
 
 try:
     from .feature_metrics import brep_bounds, measure_occt_features
+    from .ir_registry import polar_instance_diameters, translation_vector
 except ImportError:  # pragma: no cover - direct backend module execution
     from feature_metrics import brep_bounds, measure_occt_features
+    from ir_registry import polar_instance_diameters, translation_vector
 
 try:
     import cadquery as cq
@@ -710,6 +712,26 @@ def _apply_mount(
     return child
 
 
+def _resize_axial_cylinder(cutter: Any, diameters: dict[str, float]) -> dict[str, Any]:
+    """Build overrides from the analytic seed axis and axial extent."""
+    solid = cutter.val()
+    measured = measure_occt_features(solid)
+    faces = measured["cylindrical_faces"]
+    if measured["error"] or len(solid.Solids()) != 1 or len(solid.Faces()) != 3 or len(faces) != 1:
+        raise IRExecutionError("instance diameters require one complete Z-axis cylindrical cutter")
+    face = faces[0]
+    axis = face["axis"]
+    bounds = measured["bounds_mm"]
+    radius, height = face["radius_mm"], bounds["zmax"] - bounds["zmin"]
+    if (abs(axis[0]) > 1e-6 or abs(axis[1]) > 1e-6 or not math.isclose(abs(axis[2]), 1, abs_tol=1e-6)
+        or not math.isclose(face["area_mm2"], math.tau * radius * height, rel_tol=1e-6, abs_tol=1e-5)
+        or not math.isclose(solid.Volume(), math.pi * radius**2 * height, rel_tol=1e-6, abs_tol=1e-5)):
+        raise IRExecutionError("instance diameters require one complete Z-axis cylindrical cutter")
+    position = (bounds["xmin"] + bounds["xlen"] / 2, bounds["ymin"] + bounds["ylen"] / 2, bounds["zmin"])
+    return {index: _workplane("xy").circle(diameter / 2).extrude(height).translate(position)
+            for index, diameter in diameters.items()}
+
+
 def _raw_node_shape(
     node: dict[str, Any],
     inputs: list[Any],
@@ -877,23 +899,29 @@ def _raw_node_shape(
         angle = float(_resolve(values.get("angle", 360), parameters))
         axis = _vector(parameters, values.get("axis", [0, 0, 1]), "polar_pattern.axis")
         pattern_of = values.get("pattern_of")
+        cutter = inputs[0] if pattern_of is None else (shapes or {}).get(str(pattern_of))
+        if cutter is None:
+            raise IRExecutionError(f"polar_pattern.pattern_of references unknown node '{pattern_of}'")
+        try:
+            diameters = polar_instance_diameters(values)
+        except (OverflowError, ValueError) as exc:
+            raise IRExecutionError(str(exc)) from exc
+        if diameters and (abs(axis[0]) > 1e-6 or abs(axis[1]) > 1e-6 or abs(axis[2]) != 1 or angle != 360):
+            raise IRExecutionError("instance diameters require a full Z-axis polar pattern")
+        resized = _resize_axial_cylinder(cutter, diameters) if diameters else {}
+
+        def instance(index: int) -> Any:
+            seed = resized.get(str(index), cutter)
+            return seed.rotate((0, 0, 0), axis, angle * index / count) if index else seed
+
         if pattern_of is not None:
-            cutter = (shapes or {}).get(str(pattern_of))
-            if cutter is None:
-                raise IRExecutionError(
-                    f"polar_pattern.pattern_of references unknown node '{pattern_of}'"
-                )
             result = inputs[0]
             for index in range(count):
-                rotated = (
-                    cutter if index == 0
-                    else cutter.rotate((0, 0, 0), axis, angle * index / count)
-                )
-                result = result.cut(rotated)
+                result = result.cut(instance(index))
             return result
-        result = inputs[0]
+        result = instance(0)
         for index in range(1, count):
-            result = result.union(inputs[0].rotate((0, 0, 0), axis, angle * index / count))
+            result = result.union(instance(index))
         return result
     if operation in {"union", "cut", "intersect"}:
         if not inputs:
@@ -937,12 +965,7 @@ def _raw_node_shape(
     if operation == "translate":
         if len(inputs) != 1:
             raise IRExecutionError("translate requires exactly one input")
-        vec = values.get("vector")
-        if vec is None:
-            vec = values.get("position") or values.get("offset")
-        if vec is None:
-            vec = [values.get("x", 0.0), values.get("y", 0.0), values.get("z", 0.0)]
-        return inputs[0].translate(_vector(parameters, vec, "translate.vector"))
+        return inputs[0].translate(_vector(parameters, translation_vector(values), "translate.vector"))
     if operation == "rotate":
         if len(inputs) != 1:
             raise IRExecutionError("rotate requires exactly one input")

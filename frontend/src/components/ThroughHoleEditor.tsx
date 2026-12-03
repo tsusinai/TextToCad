@@ -47,6 +47,7 @@ function DiameterForm({ hole, onApply, disabled, compiling }: {
         onChange={(event) => { setDraft(event.target.value); setError(''); }} />
       <div id={`${id}-preview`} className="hole-editor-preview" aria-live="polite">
         <p>版本 {hole.modelId.slice(0, 8).toUpperCase()} · {hole.cutterId}</p>
+        {hole.pattern && <p>{hole.pattern.id} · 第 {hole.pattern.index + 1}/{hole.pattern.count} 孔 · 只改此孔</p>}
         {!valid && <p className="hole-editor-error">请输入大于 0 的有限数值。</p>}
         {changed && <><p>Ø{hole.diameter} mm → Ø{diameter} mm</p><code>{hole.fieldPath} · {hole.diameter / factor} → {diameter / factor}</code></>}
       </div>
